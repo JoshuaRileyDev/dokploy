@@ -258,6 +258,15 @@ describe("transferService", () => {
 	it("stops a database to copy it and starts it again on the source when the deploy fails", async () => {
 		let serverId = "old";
 		mocks.findPostgresById.mockImplementation(async () => postgres(serverId));
+		mocks.execAsyncRemote.mockImplementation(async (_server, command) => {
+			if (String(command).startsWith("if docker volume inspect")) {
+				return tasks("missing");
+			}
+			if (String(command).startsWith("docker volume inspect")) {
+				return tasks('{"Driver":"local","Labels":null,"Options":null}');
+			}
+			return tasks();
+		});
 		mocks.updatePostgresById.mockImplementation(
 			async (_id, data: { serverId?: string | null }) => {
 				if (data.serverId !== undefined) serverId = data.serverId as string;

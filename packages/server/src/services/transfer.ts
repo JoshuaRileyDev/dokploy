@@ -41,6 +41,7 @@ import {
 	findApplicationById,
 	updateApplication,
 } from "./application";
+import { resolveBoatBuildTarget, runOnBoatBuildMachine } from "./boat-builds";
 import {
 	deployCompose,
 	findComposeById,
@@ -49,7 +50,6 @@ import {
 	stopCompose,
 	updateCompose,
 } from "./compose";
-import { resolveBoatBuildTarget, runOnBoatBuildMachine } from "./boat-builds";
 import { deployLibsql, findLibsqlById, updateLibsqlById } from "./libsql";
 import { deployMariadb, findMariadbById, updateMariadbById } from "./mariadb";
 import { deployMongo, findMongoById, updateMongoById } from "./mongo";
@@ -184,8 +184,20 @@ const formatBytes = (bytes: number) => {
 export const volumeExportCommand = (volume: string) =>
 	`docker run --rm -v ${q(volume)}:/data:ro alpine tar -czf - --numeric-owner -C /data .`;
 
-export const volumeImportCommand = (volume: string) =>
-	`docker volume create ${q(volume)} >/dev/null && docker run --rm -i -v ${q(volume)}:/data alpine tar -xzf - --numeric-owner -C /data`;
+export interface VolumeSpec {
+	driver?: string;
+	labels?: Record<string, string>;
+	options?: Record<string, string>;
+}
+
+export const volumeCreateArgs = ({ driver, labels, options }: VolumeSpec) => [
+	...(driver && driver !== "local" ? ["--driver", driver] : []),
+	...Object.entries(labels ?? {}).flatMap(([k, v]) => ["--label", `${k}=${v}`]),
+	...Object.entries(options ?? {}).flatMap(([k, v]) => ["--opt", `${k}=${v}`]),
+];
+
+export const volumeImportCommand = (volume: string, spec: VolumeSpec = {}) =>
+	`docker volume create ${[...volumeCreateArgs(spec), volume].map(q).join(" ")} >/dev/null && docker run --rm -i -v ${q(volume)}:/data alpine tar -xzf - --numeric-owner -C /data`;
 
 export const directoryExportCommand = (directory: string) =>
 	`COPYFILE_DISABLE=1 tar -czf - --numeric-owner -C ${q(directory)} .`;
@@ -215,6 +227,65 @@ const copyStream = async (
 	log(`  ${label}: done (${formatBytes(bytes)})`);
 };
 
+const COMPOSE_PROJECT_LABEL = "com.docker.compose.project";
+const COMPOSE_VOLUME_LABEL = "com.docker.compose.volume";
+const STACK_NAMESPACE_LABEL = "com.docker.stack.namespace";
+
+// Anonymous volumes get a fresh random name per container on the target, so copying them by name is pointless.
+const isAnonymousVolume = (name: string) => /^[0-9a-f]{64}$/.test(name);
+
+const containerFilter = (service: TransferableService) => {
+	if (!isCompose(service)) {
+		return `label=com.docker.swarm.service.name=${service.appName}`;
+	}
+	return service.composeType === "stack"
+		? `label=${STACK_NAMESPACE_LABEL}=${service.appName}`
+		: `label=${COMPOSE_PROJECT_LABEL}=${service.appName}`;
+};
+
+/**
+ * Named volumes the service's containers (running or stopped) actually mount.
+ * Unlike labels this can't go stale, so it is the ground truth the copy list
+ * is checked against.
+ */
+export const listMountedVolumes = async (service: TransferableService) => {
+	const { stdout } = await runOn(
+		service.serverId ?? null,
+		`ids=$(docker ps -aq --filter ${q(containerFilter(service))}); [ -z "$ids" ] || docker inspect --format '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}' $ids`,
+	);
+	return [
+		...new Set(
+			stdout
+				.split("\n")
+				.map((line) => line.trim())
+				.filter((name) => name && !isAnonymousVolume(name)),
+		),
+	];
+};
+
+/**
+ * Compose names a project's volumes `<project>_<key>`. A volume can lose its
+ * labels (earlier transfers recreated them bare), so the prefix counts too,
+ * unless the labels say it belongs to another project.
+ */
+export const projectVolumesFromList = (stdout: string, project: string) => {
+	const names: string[] = [];
+	for (const line of stdout.split("\n")) {
+		const [name = "", composeProject = "", stackNamespace = ""] = line
+			.trim()
+			.split("|");
+		if (!name) continue;
+		const labelled = composeProject === project || stackNamespace === project;
+		const ownedElsewhere =
+			(composeProject && composeProject !== project) ||
+			(stackNamespace && stackNamespace !== project);
+		if (labelled || (name.startsWith(`${project}_`) && !ownedElsewhere)) {
+			names.push(name);
+		}
+	}
+	return names;
+};
+
 const listVolumes = async (service: TransferableService) => {
 	const names = new Set<string>();
 	for (const mount of service.mounts) {
@@ -223,17 +294,113 @@ const listVolumes = async (service: TransferableService) => {
 		}
 	}
 	if (isCompose(service)) {
-		const project = q(service.appName);
 		const { stdout } = await runOn(
 			service.serverId ?? null,
-			`docker volume ls -q --filter label=com.docker.compose.project=${project}; docker volume ls -q --filter label=com.docker.stack.namespace=${project}`,
+			`docker volume ls --format '{{.Name}}|{{.Label "${COMPOSE_PROJECT_LABEL}"}}|{{.Label "${STACK_NAMESPACE_LABEL}"}}'`,
 		);
-		for (const line of stdout.split("\n")) {
-			const name = line.trim();
-			if (name) names.add(name);
+		for (const name of projectVolumesFromList(stdout, service.appName)) {
+			names.add(name);
 		}
 	}
+	for (const name of await listMountedVolumes(service)) {
+		names.add(name);
+	}
 	return [...names];
+};
+
+const assertVolumesCovered = async (staged: StagedTransfer, log: Logger) => {
+	const mounted = await listMountedVolumes(staged.source);
+	const missing = mounted.filter((name) => !staged.volumes.includes(name));
+	if (missing.length === 0) return;
+	const message = `${staged.source.appName} mounts volume(s) that would not be copied: ${missing.join(", ")}. Aborting before anything on ${staged.sourceName} is stopped or removed`;
+	log(message);
+	throw new Error(message);
+};
+
+const parseLabels = (value: unknown) =>
+	value && typeof value === "object"
+		? (Object.fromEntries(
+				Object.entries(value).map(([k, v]) => [k, String(v)]),
+			) as Record<string, string>)
+		: {};
+
+/**
+ * What to recreate the volume with on the target. Keeping the labels lets
+ * Compose adopt the volume and later transfers still find it; a volume that
+ * already lost them gets the project labels back.
+ */
+export const targetVolumeSpec = (
+	inspected: { Driver?: string; Labels?: unknown; Options?: unknown },
+	volume: string,
+	service: TransferableService,
+): VolumeSpec => {
+	const labels = parseLabels(inspected.Labels);
+	if (isCompose(service) && volume.startsWith(`${service.appName}_`)) {
+		if (service.composeType === "stack") {
+			labels[STACK_NAMESPACE_LABEL] ??= service.appName;
+		} else if (!labels[COMPOSE_PROJECT_LABEL]) {
+			labels[COMPOSE_PROJECT_LABEL] = service.appName;
+			labels[COMPOSE_VOLUME_LABEL] ??= volume.slice(service.appName.length + 1);
+		}
+	}
+	return {
+		driver: inspected.Driver,
+		labels,
+		options: parseLabels(inspected.Options),
+	};
+};
+
+const inspectSourceVolume = async (
+	serverId: string | null,
+	volume: string,
+	service: TransferableService,
+) => {
+	const { stdout } = await runOn(
+		serverId,
+		`docker volume inspect --format '{{json .}}' ${q(volume)}`,
+	);
+	return targetVolumeSpec(JSON.parse(stdout.trim()), volume, service);
+};
+
+const targetVolumeState = async (serverId: string | null, volume: string) => {
+	const v = q(volume);
+	const { stdout } = await runOn(
+		serverId,
+		`if docker volume inspect ${v} >/dev/null 2>&1; then if [ -n "$(docker run --rm -v ${v}:/data:ro alpine ls -A /data)" ]; then echo non-empty; else echo empty; fi; else echo missing; fi`,
+	);
+	const state = stdout.trim();
+	if (state !== "missing" && state !== "empty" && state !== "non-empty") {
+		throw new Error(
+			`Could not check volume ${volume}: ${state || "no output"}`,
+		);
+	}
+	return state;
+};
+
+/**
+ * Extracting over an existing volume would mix two datasets, so a non-empty
+ * one on the target is refused. Runs before the source is stopped.
+ */
+const prepareTargetVolumes = async (staged: StagedTransfer, log: Logger) => {
+	const conflicts: string[] = [];
+	const empty: string[] = [];
+	for (const volume of staged.volumes) {
+		const state = await targetVolumeState(staged.targetServerId, volume);
+		if (state === "non-empty") conflicts.push(volume);
+		if (state === "empty") empty.push(volume);
+	}
+	if (conflicts.length > 0) {
+		const message = `Volume(s) ${conflicts.join(", ")} already exist on ${staged.targetName} and hold data. Remove or rename them there first; nothing was changed on ${staged.sourceName}`;
+		log(message);
+		throw new Error(message);
+	}
+	// An existing volume keeps its old labels on `docker volume create`, so empty ones are recreated.
+	if (empty.length > 0) {
+		await runOn(
+			staged.targetServerId,
+			`docker volume rm ${empty.map(q).join(" ")} >/dev/null`,
+		);
+	}
 };
 
 const listBindMounts = (service: TransferableService) => [
@@ -499,6 +666,8 @@ export interface StagedTransfer {
 	sourceName: string;
 	targetName: string;
 	volumes: string[];
+	/** Volumes this transfer created on the target; none of them existed with data before. */
+	copiedVolumes: string[];
 	bindMounts: string[];
 	/** Has data that has to be copied with the source stopped, so it can't run on both servers at once. */
 	stateful: boolean;
@@ -559,6 +728,7 @@ export const prepareTransfer = async (
 		sourceName: service.server?.name ?? "Dokploy Server",
 		targetName: targetServer?.name ?? "Dokploy Server",
 		volumes,
+		copiedVolumes: [],
 		bindMounts,
 		stateful:
 			(!isApplication(service) && !isCompose(service)) ||
@@ -590,6 +760,9 @@ export const stageTransfer = async (staged: StagedTransfer, log: Logger) => {
 	log(`Transferring ${source.appName} from ${sourceName} to ${targetName}`);
 	await updateStatus(serviceType, serviceId, "running");
 
+	await assertVolumesCovered(staged, log);
+	await prepareTargetVolumes(staged, log);
+
 	if (staged.stateful) {
 		log(`Stopping service on ${sourceName} to copy its data`);
 		staged.sourceStopped = true;
@@ -603,10 +776,12 @@ export const stageTransfer = async (staged: StagedTransfer, log: Logger) => {
 
 	for (const volume of staged.volumes) {
 		log(`Copying volume ${volume}`);
+		const spec = await inspectSourceVolume(sourceServerId, volume, source);
+		staged.copiedVolumes.push(volume);
 		await copyStream(
 			volume,
 			{ serverId: sourceServerId, command: volumeExportCommand(volume) },
-			{ serverId: targetServerId, command: volumeImportCommand(volume) },
+			{ serverId: targetServerId, command: volumeImportCommand(volume, spec) },
 			log,
 		);
 	}
@@ -844,8 +1019,20 @@ export const rollbackTransfer = async (staged: StagedTransfer, log: Logger) => {
 		});
 		staged.switched = false;
 	}
-	if (staged.volumes.length > 0) {
-		log(`  Data copied to ${targetName} was left in place`);
+	// The source still holds the data, and leaving the copies would make a retry refuse to overwrite them.
+	if (staged.copiedVolumes.length > 0) {
+		try {
+			await runOn(
+				staged.targetServerId,
+				`docker volume rm ${staged.copiedVolumes.map(q).join(" ")} >/dev/null`,
+			);
+			log(`  Removed the volume copies from ${targetName}`);
+		} catch (error) {
+			log(
+				`  Could not remove the volume copies from ${targetName} (${staged.copiedVolumes.join(", ")}): ${errorMessage(error)}`,
+			);
+		}
+		staged.copiedVolumes = [];
 	}
 	if (staged.sourceStopped) {
 		if (isCompose(source) && source.composeType === "stack") {
