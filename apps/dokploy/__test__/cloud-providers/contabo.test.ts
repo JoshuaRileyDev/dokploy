@@ -178,7 +178,7 @@ describe("contabo adapter", () => {
 		expect(catalog.images.map((i) => i.id)).toEqual(["u24", "u22", "d12"]);
 	});
 
-	it("creates a one-month root instance with the stored key", async () => {
+	it("creates a one-month root instance with the stored key and cloud-config", async () => {
 		let body: Record<string, unknown> = {};
 		mockContabo({
 			"POST /v1/compute/instances": (init) => {
@@ -193,6 +193,7 @@ describe("contabo adapter", () => {
 			serverType: "V159",
 			image: "u24",
 			sshKeyId: "77",
+			userData: "#cloud-config\npackage_upgrade: false\n",
 		});
 
 		expect(body).toEqual({
@@ -203,6 +204,7 @@ describe("contabo adapter", () => {
 			sshKeys: [77],
 			defaultUser: "root",
 			period: 1,
+			userData: "#cloud-config\npackage_upgrade: false\n",
 		});
 		expect(server).toMatchObject({ id: "42", status: "starting" });
 	});
@@ -283,17 +285,32 @@ describe("contabo adapter", () => {
 		expect(cloudProviders.contabo.existingServers).toBe(true);
 	});
 
-	it("adds keys to an existing server through the password reset", async () => {
+	it("reinstalls an existing server with the key and cloud-config, never through the password reset", async () => {
 		let body: Record<string, unknown> = {};
-		mockContabo({
-			"POST /v1/compute/instances/7/actions/resetPassword": (init) => {
+		const fetchSpy = mockContabo({
+			"PUT /v1/compute/instances/7": (init) => {
 				body = JSON.parse(String(init?.body));
-				return json(page([{ instanceId: 7, action: "resetPassword" }]), 201);
+				return json(page([{ instanceId: 7 }]));
 			},
 		});
 
-		await client().setServerSshKeys?.("7", ["11", "99"]);
+		await client().reinstallServer?.("7", {
+			image: "u24",
+			sshKeyId: "99",
+			userData: "#cloud-config\n",
+		});
 
-		expect(body).toEqual({ sshKeys: [11, 99] });
+		expect(body).toEqual({
+			imageId: "u24",
+			sshKeys: [99],
+			defaultUser: "root",
+			userData: "#cloud-config\n",
+		});
+		expect(
+			fetchSpy.mock.calls.some(([url]) =>
+				String(url).includes("resetPassword"),
+			),
+		).toBe(false);
+		expect(cloudProviders.contabo.reinstall).toMatch(/deleted/);
 	});
 });

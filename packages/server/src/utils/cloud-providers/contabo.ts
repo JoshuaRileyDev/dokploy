@@ -10,6 +10,7 @@ import {
 	type CloudServer,
 	type CloudServerType,
 	type CreateCloudServerInput,
+	type ReinstallCloudServerInput,
 } from "./types";
 
 const CONTABO_API_URL = "https://api.contabo.com";
@@ -424,12 +425,21 @@ class ContaboClient implements CloudProviderClient {
 		});
 	}
 
-	// Contabo's only way to change the keys of an installed server. It
-	// replaces the server's key list, so callers pass the keys it already has.
-	async setServerSshKeys(serverId: string, sshKeyIds: string[]) {
+	// The password reset action also takes sshKeys, but on a running server
+	// it returned 200 six times without the key ever reaching authorized_keys,
+	// so a reinstall is the only provider-side way in.
+	async reinstallServer(serverId: string, input: ReinstallCloudServerInput) {
 		await this.request(
-			`/v1/compute/instances/${encodeURIComponent(serverId)}/actions/resetPassword`,
-			{ method: "POST", body: { sshKeys: sshKeyIds.map(Number) } },
+			`/v1/compute/instances/${encodeURIComponent(serverId)}`,
+			{
+				method: "PUT",
+				body: {
+					imageId: input.image,
+					sshKeys: [Number(input.sshKeyId)],
+					defaultUser: "root",
+					...(input.userData && { userData: input.userData }),
+				},
+			},
 		);
 	}
 
@@ -470,6 +480,7 @@ class ContaboClient implements CloudProviderClient {
 					sshKeys: [Number(input.sshKeyId)],
 					defaultUser: "root",
 					period: 1,
+					...(input.userData && { userData: input.userData }),
 				},
 			},
 		);
@@ -534,8 +545,8 @@ export const contabo: CloudProviderDefinition = {
 	sshUsername: "root",
 	removal: "cancel",
 	existingServers: true,
-	addsSshKeys:
-		"Contabo adds the key through its password reset, which restarts the server and can remove keys you added to it by hand outside Contabo. It doesn't reinstall the server, so files and apps are kept.",
+	reinstall:
+		"Contabo reinstalls the server's operating system with Dokploy's key. Everything on its disk, including files, apps and databases, is deleted and can't be recovered.",
 	// New Contabo servers regularly take 10 to 20 minutes before they run.
 	bootTimeoutMs: 25 * 60_000,
 	createClient: (credentials) => new ContaboClient(credentials),

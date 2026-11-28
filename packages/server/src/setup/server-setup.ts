@@ -29,6 +29,8 @@ import slug from "slugify";
 import { Client } from "ssh2";
 import { recreateDirectory } from "../utils/filesystem/directory";
 import { setupMonitoring } from "./monitoring-setup";
+import { waitForPackageManagerScript } from "./server-readiness";
+import { missingSetupComponents, serverValidate } from "./server-validate";
 
 const generateToken = () => {
 	const array = new Uint8Array(64);
@@ -52,10 +54,17 @@ export const slugify = (text: string | undefined) => {
 	});
 };
 
+export type ServerSetupResult = { ok: true } | { ok: false; error: string };
+
+/**
+ * Never throws: the outcome is recorded on the "Setup Server" deployment and
+ * returned. It only succeeds once validation confirms that what the server's
+ * roles need is actually installed.
+ */
 export const serverSetup = async (
 	serverId: string,
 	onLog?: (data: any) => void,
-) => {
+): Promise<ServerSetupResult> => {
 	const server = await findServerById(serverId);
 	const { LOGS_PATH } = paths();
 
@@ -86,6 +95,16 @@ export const serverSetup = async (
 		);
 		await installRequirements(serverId, onData);
 
+		onData("\nChecking the installation: 🔄\n");
+		const validation = await serverValidate(serverId);
+		const missing = missingSetupComponents(validation, server.serverRoles);
+		if (missing.length > 0) {
+			throw new Error(
+				`Setup finished but ${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} missing on the server`,
+			);
+		}
+		onData("Installation checked: ✅\n");
+
 		if (IS_CLOUD) {
 			onData?.("\nConfiguring Monitoring: 🔄\n");
 
@@ -113,11 +132,16 @@ export const serverSetup = async (
 		await updateDeploymentStatus(deployment.deploymentId, "done");
 
 		onData?.("\nSetup Server: ✅\n");
+		return { ok: true };
 	} catch (err) {
 		console.log(err);
 
 		await updateDeploymentStatus(deployment.deploymentId, "error");
 		onData?.(`${err} ❌\n`);
+		return {
+			ok: false,
+			error: err instanceof Error ? err.message : String(err),
+		};
 	} finally {
 		logFile.end();
 	}
@@ -225,6 +249,10 @@ echo "| Operating System  | $OS_TYPE $OS_VERSION"
 echo "| Docker            | $DOCKER_VERSION_REPORT"
 echo "| Server Roles      | ${roles.join(", ")}"
 echo -e "---------------------------------------------\n"
+if [ "$OS_TYPE" = "ubuntu" ] || [ "$OS_TYPE" = "debian" ] || [ "$OS_TYPE" = "raspbian" ]; then
+	${waitForPackageManagerScript()}
+fi
+
 echo -e "1. Installing required packages (curl, wget, git, jq, openssl). "
 
 command_exists() {
@@ -333,10 +361,34 @@ const installRequirements = async (
 						reject(err);
 						return;
 					}
+					let exitCode: number | null = null;
+					let exitSignal: string | null = null;
 					stream
+						.on("exit", (code: number | null, signal?: string) => {
+							exitCode = code;
+							exitSignal = signal ?? null;
+						})
 						.on("close", () => {
 							client.end();
-							resolve();
+							// A dropped connection closes the stream without an exit
+							// status; that used to be reported as a successful setup.
+							if (exitCode === 0) {
+								resolve();
+							} else if (exitCode === null) {
+								reject(
+									new Error(
+										exitSignal
+											? `The setup script was killed by ${exitSignal}`
+											: "The SSH connection closed before the setup script finished",
+									),
+								);
+							} else {
+								reject(
+									new Error(
+										`The setup script failed with exit code ${exitCode}`,
+									),
+								);
+							}
 						})
 						.on("data", (data: string) => {
 							onData?.(data.toString());
@@ -530,8 +582,8 @@ const installUtilities = () => `
 		;;
 	ubuntu | debian | raspbian)
 		export DEBIAN_FRONTEND=noninteractive
-		$SUDO_CMD apt-get update -y >/dev/null
-		$SUDO_CMD apt-get install -y unzip curl wget git git-lfs jq openssl >/dev/null
+		$SUDO_CMD apt-get -o DPkg::Lock::Timeout=600 update -y >/dev/null
+		$SUDO_CMD apt-get -o DPkg::Lock::Timeout=600 install -y unzip curl wget git git-lfs jq openssl >/dev/null
 		;;
 	centos | fedora | rhel | ol | rocky | almalinux | opencloudos | amzn)
 		if [ "$OS_TYPE" = "amzn" ]; then
@@ -663,6 +715,10 @@ if ! [ -x "$(command -v docker)" ]; then
             fi
 
             if ! [ -x "$(command -v docker)" ]; then
+                # get.docker.com runs apt without a lock timeout.
+                if command -v apt-get >/dev/null 2>&1; then
+                    ${waitForPackageManagerScript()}
+                fi
                 curl -s https://get.docker.com | $SUDO_CMD sh -s -- --version $DOCKER_VERSION 2>&1
                 if ! [ -x "$(command -v docker)" ]; then
                     echo " - Docker installation failed."

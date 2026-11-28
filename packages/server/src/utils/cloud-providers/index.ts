@@ -9,6 +9,7 @@ import type {
 } from "./types";
 import { vultr } from "./vultr";
 
+export * from "./cloud-init";
 export * from "./types";
 
 export const cloudProviders: Record<

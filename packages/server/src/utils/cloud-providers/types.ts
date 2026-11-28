@@ -156,6 +156,14 @@ export interface CreateCloudServerInput {
 	serverType: string;
 	image: string;
 	sshKeyId: string;
+	/** Cloud-config from `dokployCloudConfig`, for providers that accept user data. */
+	userData?: string;
+}
+
+export interface ReinstallCloudServerInput {
+	image: string;
+	sshKeyId: string;
+	userData?: string;
 }
 
 export interface CloudProviderClient {
@@ -178,10 +186,13 @@ export interface CloudProviderClient {
 	/** Required when the definition sets `existingServers`. */
 	listServers?(): Promise<CloudExistingServer[]>;
 	/**
-	 * Required when the definition sets `addsSshKeys`. Puts these provider
-	 * SSH keys on an existing server; the change may land after it returns.
+	 * Required when the definition sets `reinstall`. Wipes the server and
+	 * installs the image with the key; the reinstall may start after it returns.
 	 */
-	setServerSshKeys?(serverId: string, sshKeyIds: string[]): Promise<void>;
+	reinstallServer?(
+		serverId: string,
+		input: ReinstallCloudServerInput,
+	): Promise<void>;
 }
 
 export interface CloudProviderDefinition {
@@ -205,10 +216,12 @@ export interface CloudProviderDefinition {
 	 */
 	existingServers?: boolean;
 	/**
-	 * Set when the provider can add an SSH key to an existing server; says
-	 * what that does to the server, for the confirmation shown first.
+	 * Set when an existing server can be reinstalled with Dokploy's key; says
+	 * what that destroys, for the confirmation shown first. Providers that
+	 * can only add keys through a password reset don't get an option: Contabo's
+	 * reset returned 200 without ever installing the key.
 	 */
-	addsSshKeys?: string;
+	reinstall?: string;
 	/** How long a new server may take to start. Defaults to five minutes. */
 	bootTimeoutMs?: number;
 	/**

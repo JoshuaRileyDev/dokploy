@@ -193,16 +193,23 @@ export const apiAdoptCloudServer = z
 		port: z.number().int().min(1).max(65535).default(22),
 		/**
 		 * How the key gets onto the server: it's already there, Dokploy logs in
-		 * once with the password to add it, or the provider adds it.
+		 * once with the password to add it, or the provider wipes the server
+		 * and reinstalls it with the key.
 		 */
-		access: z.enum(["key", "password", "provider"]).default("key"),
+		access: z.enum(["key", "password", "reinstall"]).default("key"),
 		// Used once to add the SSH key, never stored.
 		password: z.string().optional(),
+		/** The provider server's name, typed to confirm a reinstall. */
+		confirmReinstall: z.string().optional(),
 		runSetup: z.boolean().default(true),
 	})
 	.refine((input) => input.access !== "password" || !!input.password, {
 		message: "Enter the password",
 		path: ["password"],
+	})
+	.refine((input) => input.access !== "reinstall" || !!input.confirmReinstall, {
+		message: "Type the server's name to confirm the reinstall",
+		path: ["confirmReinstall"],
 	});
 
 export const apiFindServerProvisioning = z.object({

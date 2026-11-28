@@ -1,4 +1,5 @@
 import { Client } from "ssh2";
+import type { ServerRole } from "../db/schema";
 import { findServerById } from "../services/server";
 
 export const validateDocker = () => `
@@ -85,6 +86,14 @@ export const validateTraefik = () => `
   fi
 `;
 
+export const validateSwarmWorker = () => `
+  if [ "$(docker info --format '{{.Swarm.LocalNodeState}} {{.Swarm.ControlAvailable}}' 2>/dev/null)" = "active false" ]; then
+    echo true
+  else
+    echo false
+  fi
+`;
+
 export const validateMainDirectory = () => `
   if [ -d "/etc/dokploy" ]; then
 	echo true
@@ -119,6 +128,44 @@ export const validateDockerGroup = () => `
   fi
 `;
 
+export interface ServerValidation {
+	docker: { version: string; enabled: boolean };
+	rclone: { version: string; enabled: boolean };
+	nixpacks: { version: string; enabled: boolean };
+	buildpacks: { version: string; enabled: boolean };
+	railpack: { version: string; enabled: boolean };
+	act: { version: string; enabled: boolean };
+	traefik: { version: string; enabled: boolean };
+	isDokployNetworkInstalled: boolean;
+	isSwarmInstalled: boolean;
+	isSwarmWorker?: boolean;
+	isMainDirectoryInstalled: boolean;
+	privilegeMode: string;
+	dockerGroupMember: boolean;
+}
+
+/** What a finished setup should have installed for these roles but didn't. */
+export const missingSetupComponents = (
+	validation: ServerValidation,
+	roles: ServerRole[],
+) => {
+	const missing: string[] = [];
+	if (!validation.docker?.enabled) missing.push("Docker");
+	if (roles.includes("deploy")) {
+		if (!validation.isSwarmInstalled) missing.push("Docker Swarm");
+		if (!validation.traefik?.enabled) missing.push("Traefik");
+		// Overlay networks only show up on a worker once a task uses them.
+		if (!validation.isDokployNetworkInstalled && !validation.isSwarmWorker) {
+			missing.push("the dokploy-network network");
+		}
+		if (!validation.isMainDirectoryInstalled) missing.push("/etc/dokploy");
+	}
+	if (roles.includes("workflow") && !validation.act?.enabled) {
+		missing.push("the workflow runner (act)");
+	}
+	return missing;
+};
+
 export const serverValidate = async (serverId: string) => {
 	const client = new Client();
 	const server = await findServerById(serverId);
@@ -126,7 +173,7 @@ export const serverValidate = async (serverId: string) => {
 		throw new Error("No SSH Key found");
 	}
 
-	return new Promise<string>((resolve, reject) => {
+	return new Promise<ServerValidation>((resolve, reject) => {
 		client
 			.once("ready", () => {
 				const bashCommand = `
@@ -163,13 +210,14 @@ export const serverValidate = async (serverId: string) => {
 
           isDokployNetworkInstalled=$(${validateDokployNetwork()})
           isSwarmInstalled=$(${validateSwarm()})
+          isSwarmWorker=$(${validateSwarmWorker()})
           isMainDirectoryInstalled=$(${validateMainDirectory()})
 
           sudoAccessResult=$(${validateSudoAccess()})
           privilegeMode=$(echo $sudoAccessResult | awk '{print $1}')
           isDockerGroupMember=$(${validateDockerGroup()})
 
-  echo "{\\"docker\\": {\\"version\\": \\"$dockerVersion\\", \\"enabled\\": $dockerEnabled}, \\"rclone\\": {\\"version\\": \\"$rcloneVersion\\", \\"enabled\\": $rcloneEnabled}, \\"nixpacks\\": {\\"version\\": \\"$nixpacksVersion\\", \\"enabled\\": $nixpacksEnabled}, \\"buildpacks\\": {\\"version\\": \\"$buildpacksVersion\\", \\"enabled\\": $buildpacksEnabled}, \\"railpack\\": {\\"version\\": \\"$railpackVersion\\", \\"enabled\\": $railpackEnabled}, \\"act\\": {\\"version\\": \\"$actVersion\\", \\"enabled\\": $actEnabled}, \\"traefik\\": {\\"version\\": \\"$traefikVersion\\", \\"enabled\\": $traefikEnabled}, \\"isDokployNetworkInstalled\\": $isDokployNetworkInstalled, \\"isSwarmInstalled\\": $isSwarmInstalled, \\"isMainDirectoryInstalled\\": $isMainDirectoryInstalled, \\"privilegeMode\\": \\"$privilegeMode\\", \\"dockerGroupMember\\": $isDockerGroupMember}"
+  echo "{\\"docker\\": {\\"version\\": \\"$dockerVersion\\", \\"enabled\\": $dockerEnabled}, \\"rclone\\": {\\"version\\": \\"$rcloneVersion\\", \\"enabled\\": $rcloneEnabled}, \\"nixpacks\\": {\\"version\\": \\"$nixpacksVersion\\", \\"enabled\\": $nixpacksEnabled}, \\"buildpacks\\": {\\"version\\": \\"$buildpacksVersion\\", \\"enabled\\": $buildpacksEnabled}, \\"railpack\\": {\\"version\\": \\"$railpackVersion\\", \\"enabled\\": $railpackEnabled}, \\"act\\": {\\"version\\": \\"$actVersion\\", \\"enabled\\": $actEnabled}, \\"traefik\\": {\\"version\\": \\"$traefikVersion\\", \\"enabled\\": $traefikEnabled}, \\"isDokployNetworkInstalled\\": $isDokployNetworkInstalled, \\"isSwarmInstalled\\": $isSwarmInstalled, \\"isSwarmWorker\\": $isSwarmWorker, \\"isMainDirectoryInstalled\\": $isMainDirectoryInstalled, \\"privilegeMode\\": \\"$privilegeMode\\", \\"dockerGroupMember\\": $isDockerGroupMember}"
         `;
 				client.exec(bashCommand, (err, stream) => {
 					if (err) {
