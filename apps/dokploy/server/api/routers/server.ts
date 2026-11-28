@@ -402,6 +402,9 @@ export const serverRouter = createTRPCRouter({
 			.select({
 				...getTableColumns(server),
 				totalSum: sql<number>`cast(count(${applications.applicationId}) + count(${compose.composeId}) + count(${redis.redisId}) + count(${mariadb.mariadbId}) + count(${mongo.mongoId}) + count(${mysql.mysqlId}) + count(${postgres.postgresId}) as integer)`,
+				// Spelled out because Drizzle can drop the table qualifiers, which
+				// would compare the subquery's own column with itself.
+				isBoatBuildMachine: sql<boolean>`exists (select 1 from "boat_build_machine" where "boat_build_machine"."serverId" = "server"."serverId")`,
 			})
 			.from(server)
 			.leftJoin(applications, eq(applications.serverId, server.serverId))

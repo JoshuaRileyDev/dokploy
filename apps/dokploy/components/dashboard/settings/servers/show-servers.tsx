@@ -621,7 +621,9 @@ export const ShowServers = () => {
 		[folders],
 	);
 
-	const servers = data ?? [];
+	// Boat build machines come and go with the build pool and are managed
+	// from Settings › Boat, so they'd only clutter this list.
+	const servers = (data ?? []).filter((s) => !s.isBoatBuildMachine);
 	const terms = search.toLowerCase().split(/\s+/).filter(Boolean);
 
 	// Folder counts reflect search and role filters so the chips always describe what clicking them shows.
