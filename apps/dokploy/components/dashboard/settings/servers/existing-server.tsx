@@ -37,7 +37,7 @@ import { api, type RouterOutputs } from "@/utils/api";
 type ProviderDefinition = RouterOutputs["cloudProvider"]["providers"][number];
 type Account = RouterOutputs["cloudProvider"]["all"][number];
 type ExistingServer = RouterOutputs["cloudProvider"]["existingServers"][number];
-type Access = "key" | "password" | "provider";
+type Access = "key" | "password" | "reinstall";
 
 const toServerName = (name: string) =>
 	name
@@ -82,6 +82,7 @@ export const ExistingServer = ({
 	const [sshKeyId, setSshKeyId] = useState("");
 	const [access, setAccess] = useState<Access>("key");
 	const [password, setPassword] = useState("");
+	const [confirmReinstall, setConfirmReinstall] = useState("");
 	const [username, setUsername] = useState("root");
 	const [port, setPort] = useState(22);
 	const [runSetup, setRunSetup] = useState(true);
@@ -127,6 +128,7 @@ export const ExistingServer = ({
 	const selectServer = (server: ExistingServer) => {
 		setServerId(server.id);
 		setName(toServerName(server.name));
+		setConfirmReinstall("");
 	};
 
 	const createKey = async () => {
@@ -153,7 +155,8 @@ export const ExistingServer = ({
 		!unavailableReason(selected) &&
 		!!name.trim() &&
 		!!sshKeyId &&
-		(access !== "password" || !!password);
+		(access !== "password" || !!password) &&
+		(access !== "reinstall" || confirmReinstall.trim() === selected.name);
 
 	const onSubmit = async () => {
 		if (!selected || !account) return;
@@ -167,11 +170,14 @@ export const ExistingServer = ({
 			port,
 			access,
 			password: access === "password" ? password : undefined,
+			confirmReinstall:
+				access === "reinstall" ? confirmReinstall.trim() : undefined,
 			runSetup,
 		})
 			.then(async () => {
 				toast.success(`Adding ${name} from ${provider?.label}`);
 				setPassword("");
+				setConfirmReinstall("");
 				await Promise.all([
 					utils.cloudProvider.provisionings.invalidate(),
 					utils.cloudProvider.existingServers.invalidate(),
@@ -186,7 +192,12 @@ export const ExistingServer = ({
 			);
 	};
 
-	const accessOptions: { id: Access; title: string; description: string }[] = [
+	const accessOptions: {
+		id: Access;
+		title: string;
+		description: string;
+		destructive?: boolean;
+	}[] = [
 		{
 			id: "key",
 			title: "It's already on the server",
@@ -196,15 +207,15 @@ export const ExistingServer = ({
 			id: "password",
 			title: "Add it with the password",
 			description:
-				"Dokploy logs in once with the password to add the key. The password isn't stored.",
+				"Dokploy logs in once with the password to add the key, then checks the key works. The password isn't stored.",
 		},
-		...(provider?.addsSshKeys
+		...(provider?.reinstall
 			? [
 					{
-						id: "provider" as const,
-						title: `Have ${provider.label} add it`,
-						description:
-							"For when you can't log in at all. Takes a few minutes.",
+						id: "reinstall" as const,
+						title: "Wipe and reinstall",
+						description: `${provider.label} reinstalls the server with the key. Deletes everything on it.`,
+						destructive: true,
 					},
 				]
 			: []),
@@ -456,6 +467,9 @@ export const ExistingServer = ({
 											"flex flex-col gap-1 rounded-lg border px-3 py-2.5 text-left transition-colors duration-150 ease-out hover:border-foreground/20 hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
 											access === option.id &&
 												"border-primary bg-primary/5 ring-1 ring-primary hover:border-primary hover:bg-primary/5",
+											access === option.id &&
+												option.destructive &&
+												"border-destructive bg-destructive/5 ring-destructive hover:border-destructive hover:bg-destructive/5",
 										)}
 									>
 										<span className="text-sm font-medium">{option.title}</span>
@@ -505,33 +519,49 @@ export const ExistingServer = ({
 									</div>
 								</div>
 							)}
-							{access === "provider" && provider?.addsSshKeys && (
-								<AlertBlock type="warning">{provider.addsSshKeys}</AlertBlock>
+							{access === "reinstall" && provider?.reinstall && (
+								<div className="flex flex-col gap-2">
+									<AlertBlock type="error">{provider.reinstall}</AlertBlock>
+									<Label htmlFor="existing-server-confirm-reinstall">
+										Type <span className="font-mono">{selected.name}</span> to
+										confirm
+									</Label>
+									<div className="sm:w-80">
+										<Input
+											id="existing-server-confirm-reinstall"
+											autoComplete="off"
+											value={confirmReinstall}
+											onChange={(e) => setConfirmReinstall(e.target.value)}
+										/>
+									</div>
+								</div>
 							)}
 						</div>
 
-						<div className="grid gap-4 sm:grid-cols-[1fr_120px]">
-							<div className="flex flex-col gap-2">
-								<Label htmlFor="existing-server-user">SSH user</Label>
-								<Input
-									id="existing-server-user"
-									value={username}
-									autoComplete="off"
-									onChange={(e) => setUsername(e.target.value)}
-								/>
+						{access !== "reinstall" && (
+							<div className="grid gap-4 sm:grid-cols-[1fr_120px]">
+								<div className="flex flex-col gap-2">
+									<Label htmlFor="existing-server-user">SSH user</Label>
+									<Input
+										id="existing-server-user"
+										value={username}
+										autoComplete="off"
+										onChange={(e) => setUsername(e.target.value)}
+									/>
+								</div>
+								<div className="flex flex-col gap-2">
+									<Label htmlFor="existing-server-port">Port</Label>
+									<Input
+										id="existing-server-port"
+										type="number"
+										min={1}
+										max={65535}
+										value={port}
+										onChange={(e) => setPort(Number(e.target.value) || 22)}
+									/>
+								</div>
 							</div>
-							<div className="flex flex-col gap-2">
-								<Label htmlFor="existing-server-port">Port</Label>
-								<Input
-									id="existing-server-port"
-									type="number"
-									min={1}
-									max={65535}
-									value={port}
-									onChange={(e) => setPort(Number(e.target.value) || 22)}
-								/>
-							</div>
-						</div>
+						)}
 
 						<div className="flex items-start gap-2">
 							<Checkbox
@@ -561,8 +591,9 @@ export const ExistingServer = ({
 						onClick={onSubmit}
 						isLoading={isAdding}
 						disabled={!canSubmit}
+						variant={access === "reinstall" ? "destructive" : "default"}
 					>
-						Add server
+						{access === "reinstall" ? "Wipe, reinstall and add" : "Add server"}
 					</Button>
 				</DialogFooter>
 			</div>

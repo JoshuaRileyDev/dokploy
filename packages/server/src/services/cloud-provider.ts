@@ -10,12 +10,18 @@ import {
 	serverProvisioning,
 	sshKeys,
 } from "@dokploy/server/db/schema";
+import {
+	readHostKey,
+	sshReadinessProbes,
+	waitForServerReady,
+} from "@dokploy/server/setup/server-readiness";
 import { serverSetup } from "@dokploy/server/setup/server-setup";
 import {
 	type CloudCredentials,
 	type CloudProviderClient,
 	CloudProviderError,
 	createCloudProviderClient,
+	dokployCloudConfig,
 	getCloudProviderDefinition,
 } from "@dokploy/server/utils/cloud-providers";
 import { generateSSHKey } from "@dokploy/server/utils/filesystem/ssh";
@@ -404,40 +410,47 @@ const waitForRunning = async (
 	throw new Error("Timed out waiting for the server to start");
 };
 
-const waitForSsh = async (
-	host: string,
-	username: string,
-	privateKey: string,
-	onAttempt: (elapsedSeconds: number) => void,
-	timeoutMs = 5 * 60_000,
-	port = 22,
+const formatDuration = (ms: number) => {
+	const total = Math.round(ms / 1000);
+	return total >= 60
+		? `${Math.floor(total / 60)}m ${total % 60}s`
+		: `${total}s`;
+};
+
+/**
+ * Waits until the server is safe to set up (see `waitForServerReady`),
+ * mirroring progress onto the job.
+ */
+const waitUntilReady = async (
+	serverProvisioningId: string,
+	connection: {
+		host: string;
+		port: number;
+		username: string;
+		privateKey: string;
+	},
+	options: {
+		allowReboot: boolean;
+		previousHostKey?: string;
+		timeoutMs?: number;
+	},
 ) => {
-	const startedAt = Date.now();
-	while (Date.now() - startedAt < timeoutMs) {
-		const connected = await new Promise<boolean>((resolve) => {
-			const client = new Client();
-			client
-				.once("ready", () => {
-					client.end();
-					resolve(true);
-				})
-				.once("error", () => {
-					client.end();
-					resolve(false);
-				})
-				.connect({
-					host,
-					port,
-					username,
-					privateKey,
-					readyTimeout: 15_000,
-				});
-		});
-		if (connected) return;
-		onAttempt(Math.round((Date.now() - startedAt) / 1000));
-		await new Promise((resolve) => setTimeout(resolve, 5_000));
-	}
-	throw new Error("Timed out waiting for SSH on the new server");
+	await updateProvisioning(serverProvisioningId, {
+		status: "waiting_for_ssh",
+		ipAddress: connection.host,
+		message: `Waiting for SSH on ${connection.host}`,
+	});
+	const report = await waitForServerReady(sshReadinessProbes(connection), {
+		...options,
+		onProgress: (message) => {
+			void updateProvisioning(serverProvisioningId, { message });
+		},
+	});
+	console.log(
+		`Server ${connection.host} is ready for setup:`,
+		JSON.stringify(report),
+	);
+	return report;
 };
 
 export const startCloudServerProvisioning = async (
@@ -487,6 +500,7 @@ export const startCloudServerProvisioning = async (
 const installOnServer = async (
 	serverProvisioningId: string,
 	serverId: string,
+	startedAt?: number,
 ) => {
 	await updateProvisioning(serverProvisioningId, {
 		status: "installing",
@@ -494,11 +508,9 @@ const installOnServer = async (
 		message: "Installing Docker, Traefik and build tools",
 	});
 
-	let setupFailed = false;
 	let lastLine = "";
-	await serverSetup(serverId, (data) => {
+	const result = await serverSetup(serverId, (data) => {
 		const text = String(data ?? "");
-		if (text.includes("❌")) setupFailed = true;
 		const line = text
 			.split("\n")
 			.map((part) =>
@@ -517,15 +529,15 @@ const installOnServer = async (
 		}
 	});
 
-	if (setupFailed) {
-		throw new Error(
-			`Server setup did not finish: ${lastLine || "see the server's deployment logs"}`,
-		);
+	if (!result.ok) {
+		throw new Error(`Server setup did not finish: ${result.error}`);
 	}
 
 	await updateProvisioning(serverProvisioningId, {
 		status: "completed",
-		message: "Server is ready",
+		message: startedAt
+			? `Server is ready (${formatDuration(Date.now() - startedAt)} in total)`
+			: "Server is ready",
 	});
 };
 
@@ -538,6 +550,7 @@ const runProvisioning = async (
 	const { config, organizationId } = provisioning;
 	const definition = getCloudProviderDefinition(account.providerType);
 	const client = clientFor(account);
+	const startedAt = Date.now();
 
 	let providerServerId: string | undefined;
 	let providerSshKeyId: string | undefined;
@@ -579,6 +592,7 @@ const runProvisioning = async (
 			location: config.location,
 			image: config.image,
 			sshKeyId: providerSshKeyId,
+			userData: dokployCloudConfig(keys.publicKey),
 		});
 		providerServerId = created.id;
 		await updateProvisioning(id, {
@@ -601,16 +615,18 @@ const runProvisioning = async (
 			);
 		}
 
-		await updateProvisioning(id, {
-			status: "waiting_for_ssh",
-			ipAddress,
-			message: `Waiting for SSH on ${ipAddress}`,
-		});
-		await waitForSsh(ipAddress, sshUsername, keys.privateKey, (elapsed) => {
-			void updateProvisioning(id, {
-				message: `Waiting for SSH on ${ipAddress} (${elapsed}s)`,
-			});
-		});
+		await waitUntilReady(
+			id,
+			{
+				host: ipAddress,
+				port: 22,
+				username: sshUsername,
+				privateKey: keys.privateKey,
+			},
+			// A fresh server has nothing running yet, so rebooting for a new
+			// kernel before setup costs nothing but a minute.
+			{ allowReboot: true },
+		);
 
 		const dokployServer = await createServer(
 			{
@@ -630,7 +646,7 @@ const runProvisioning = async (
 			console.error("Post-create hook failed for provisioned server:", error),
 		);
 
-		await installOnServer(id, dokployServerId);
+		await installOnServer(id, dokployServerId, startedAt);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : "Unknown error";
 
@@ -929,8 +945,9 @@ export const listExistingCloudServers = async (
 /**
  * Registers a server that already exists on the provider account. When the
  * key is already on the server or a password is given, the login is checked
- * before anything is saved; when the provider adds the key, that and the rest
- * run in the background like provisioning.
+ * before anything is saved; a reinstall with the key and the rest run in the
+ * background like provisioning. Nothing is reported as added until a login
+ * with the key has worked.
  */
 export const adoptCloudServer = async (
 	input: z.infer<typeof apiAdoptCloudServer>,
@@ -942,13 +959,12 @@ export const adoptCloudServer = async (
 		organizationId,
 	);
 	const { definition, client } = existingClientFor(account);
-	if (
-		input.access === "provider" &&
-		(!definition.addsSshKeys || !client.setServerSshKeys)
-	) {
+	const reinstallServer = client.reinstallServer?.bind(client);
+	const isReinstall = input.access === "reinstall";
+	if (isReinstall && (!definition.reinstall || !reinstallServer)) {
 		throw new TRPCError({
 			code: "BAD_REQUEST",
-			message: `${definition.label} can't add SSH keys to existing servers`,
+			message: `${definition.label} servers can't be reinstalled from here`,
 		});
 	}
 	const providerServer = (await listExistingCloudServers(account)).find(
@@ -980,6 +996,21 @@ export const adoptCloudServer = async (
 		});
 	}
 
+	if (isReinstall) {
+		if (input.confirmReinstall?.trim() !== providerServer.name) {
+			throw new TRPCError({
+				code: "BAD_REQUEST",
+				message: `Type ${providerServer.name} exactly to confirm that everything on it will be deleted`,
+			});
+		}
+		if (!providerServer.image) {
+			throw new TRPCError({
+				code: "BAD_REQUEST",
+				message: `${definition.label} doesn't say which image this server runs, so it can't be reinstalled from here`,
+			});
+		}
+	}
+
 	const sshKey = await db.query.sshKeys.findFirst({
 		where: and(
 			eq(sshKeys.sshKeyId, input.sshKeyId),
@@ -990,8 +1021,11 @@ export const adoptCloudServer = async (
 		throw new TRPCError({ code: "NOT_FOUND", message: "SSH key not found" });
 	}
 
-	const target = `${input.username}@${host}${input.port === 22 ? "" : `:${input.port}`}`;
-	const connection = { host, port: input.port, username: input.username };
+	// A reinstall always comes back with root on port 22.
+	const username = isReinstall ? "root" : input.username;
+	const port = isReinstall ? 22 : input.port;
+	const target = `${username}@${host}${port === 22 ? "" : `:${port}`}`;
+	const connection = { host, port, username };
 
 	if (input.access === "password") {
 		await installPublicKey(
@@ -1004,7 +1038,7 @@ export const adoptCloudServer = async (
 			});
 		});
 	}
-	if (input.access !== "provider") {
+	if (!isReinstall) {
 		await openSsh({ ...connection, privateKey: sshKey.privateKey })
 			.then((ssh) => ssh.end())
 			.catch((error) => {
@@ -1024,12 +1058,10 @@ export const adoptCloudServer = async (
 			cloudProviderAccountId: account.cloudProviderAccountId,
 			organizationId,
 			providerType: account.providerType,
-			status:
-				input.access === "provider" ? "creating_server" : "waiting_for_ssh",
-			message:
-				input.access === "provider"
-					? `Asking ${definition.label} to add the SSH key`
-					: "Connected over SSH",
+			status: isReinstall ? "creating_server" : "waiting_for_ssh",
+			message: isReinstall
+				? `Asking ${definition.label} to reinstall the server`
+				: "Connected over SSH",
 			providerServerId: providerServer.id,
 			ipAddress: host,
 			config: {
@@ -1050,37 +1082,38 @@ export const adoptCloudServer = async (
 	}
 	const id = provisioning.serverProvisioningId;
 
+	const startedAt = Date.now();
+	const keyConnection = { ...connection, privateKey: sshKey.privateKey };
+
 	const finish = async () => {
-		if (input.access === "provider") {
+		if (isReinstall && reinstallServer && providerServer.image) {
+			// Read before the wipe so the old system, which may still accept
+			// the key, isn't mistaken for the reinstalled one.
+			const previousHostKey = await readHostKey(keyConnection);
 			const providerSshKeyId = await client.importSshKey(
 				`dokploy-${input.name.replace(/[^a-zA-Z0-9-]/g, "-")}-${nanoid(6)}`,
 				sshKey.publicKey,
 			);
 			await updateProvisioning(id, { providerSshKeyId });
-			await client.setServerSshKeys?.(providerServer.id, [
-				...providerServer.sshKeyIds,
-				providerSshKeyId,
-			]);
+			await reinstallServer(providerServer.id, {
+				image: providerServer.image,
+				sshKeyId: providerSshKeyId,
+				userData: dokployCloudConfig(sshKey.publicKey),
+			});
 			await updateProvisioning(id, {
-				message: `Waiting for ${definition.label} to restart the server`,
+				message: `Waiting for ${definition.label} to reinstall the server`,
 			});
 			await waitForRunning(client, providerServer.id, definition.bootTimeoutMs);
-			await updateProvisioning(id, {
-				status: "waiting_for_ssh",
-				message: `Waiting for the key to work on ${host}`,
+			// The instance often still reports "running" while the reinstall
+			// is queued, so most of the reinstall happens inside this wait.
+			await waitUntilReady(id, keyConnection, {
+				allowReboot: true,
+				previousHostKey,
+				timeoutMs: 30 * 60_000,
 			});
-			await waitForSsh(
-				host,
-				input.username,
-				sshKey.privateKey,
-				(elapsed) => {
-					void updateProvisioning(id, {
-						message: `Waiting for the key to work on ${host} (${elapsed}s)`,
-					});
-				},
-				15 * 60_000,
-				input.port,
-			);
+		} else if (input.runSetup) {
+			// The server already runs the user's things, so it's never rebooted.
+			await waitUntilReady(id, keyConnection, { allowReboot: false });
 		}
 
 		const dokployServer = await createServer(
@@ -1088,8 +1121,8 @@ export const adoptCloudServer = async (
 				name: input.name,
 				description: `${definition.label} ${providerServer.serverTypeLabel || providerServer.serverType} in ${providerServer.location}`,
 				ipAddress: host,
-				port: input.port,
-				username: input.username,
+				port,
+				username,
 				sshKeyId: sshKey.sshKeyId,
 				serverType: input.role,
 				enableDockerCleanup: true,
@@ -1107,7 +1140,7 @@ export const adoptCloudServer = async (
 			console.error("Post-create hook failed for added server:", error),
 		);
 		if (input.runSetup) {
-			await installOnServer(id, dokployServer.serverId);
+			await installOnServer(id, dokployServer.serverId, startedAt);
 		}
 		return dokployServer.serverId;
 	};
@@ -1124,14 +1157,16 @@ export const adoptCloudServer = async (
 			status: "failed",
 			error: current?.serverId
 				? `${message}. Open the server and run Setup Server to retry.`
-				: `${message}. The server on ${definition.label} wasn't changed by Dokploy beyond the SSH key; dismiss this and try again.`,
+				: isReinstall
+					? `${message}. Dokploy asked ${definition.label} to reinstall the server; check it in the ${definition.label} panel, then dismiss this and try again.`
+					: `${message}. The server on ${definition.label} wasn't changed by Dokploy beyond the SSH key; dismiss this and try again.`,
 		});
 		throw error;
 	});
 
 	// With the login already proven, registering is quick, so the caller
 	// learns about a failure there; setup and provider key changes carry on.
-	if (input.access !== "provider" && !input.runSetup) {
+	if (!isReinstall && !input.runSetup) {
 		await run;
 	} else {
 		void run.catch((error) =>
