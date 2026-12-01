@@ -61,7 +61,10 @@ import {
 } from "./deployment";
 import { generateApplyPatchesCommand } from "./patch";
 import { validUniqueServerAppName } from "./project";
-import { findRegistryByIdWithCredentials } from "./registry";
+import {
+	findRegistryByIdWithCredentials,
+	loginOrganizationRegistries,
+} from "./registry";
 
 export type Compose = typeof compose.$inferSelect;
 
@@ -464,6 +467,11 @@ const buildOnBuildServer = async (
 	await prepareSourceOnTarget(compose, buildServerId, logPath, {
 		reuseExisting,
 	});
+	await loginOrganizationRegistries(
+		compose.environment.project.organizationId,
+		buildServerId,
+		logPath,
+	);
 
 	const [buildPlatform, deployPlatform] = await Promise.all([
 		getDockerPlatform(buildServerId),
@@ -582,6 +590,11 @@ const runComposeDeployment = async (
 			await runWithLog(deployTarget, downCommand, deployLogPath);
 		}
 
+		await loginOrganizationRegistries(
+			compose.environment.project.organizationId,
+			deployTarget,
+			deployLogPath,
+		);
 		const deployCommand = await getBuildComposeCommand(compose, {
 			targetServerId: deployTarget,
 			prebuilt,

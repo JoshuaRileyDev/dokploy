@@ -1016,7 +1016,6 @@ export const userRouter = createTRPCRouter({
 			await audit(ctx, {
 				action: "create",
 				resourceType: "user",
-				resourceId: input.invitationId,
 				resourceName: currentInvitation?.email || "",
 				metadata: { type: "sendInvitation" },
 			});
