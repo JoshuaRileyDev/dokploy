@@ -58,6 +58,7 @@ export const buildRedis = async (rawRedis: RedisNested) => {
 		StopGracePeriod,
 		EndpointSpec,
 		Ulimits,
+		LogDriver,
 	} = generateConfigContainer(redis);
 	const resources = guardResources(
 		calculateResources({
@@ -127,6 +128,7 @@ export const buildRedis = async (rawRedis: RedisNested) => {
 					}),
 				},
 			},
+			...(LogDriver && { LogDriver }),
 			Networks: resolvedNetworks,
 			RestartPolicy,
 			Placement,

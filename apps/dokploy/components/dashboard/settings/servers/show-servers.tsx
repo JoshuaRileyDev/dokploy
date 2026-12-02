@@ -19,6 +19,7 @@ import {
 	Trash2,
 	X,
 } from "lucide-react";
+import Link from "next/link";
 import { useRouter } from "next/router";
 import { useEffect, useMemo, useState } from "react";
 import { Badge } from "@/components/ui/badge";
@@ -170,6 +171,7 @@ const ServerActions = ({
 		!!permissions?.service.create &&
 		!!permissions?.deployment.create;
 	const [isMigrateOpen, setIsMigrateOpen] = useState(false);
+	const { data: auth } = api.user.get.useQuery();
 	const serverActionsProps = {
 		serverId: server.serverId,
 		serverName: server.name,
@@ -296,7 +298,21 @@ const ServerActions = ({
 							onNewFolder={() => onNewFolder(server.serverId)}
 						/>
 					)}
-					{permissions?.server.delete && (
+					{auth?.role === "owner" && server.isCloudServer && (
+						<>
+							<DropdownMenuSeparator />
+							<DropdownMenuItem
+								asChild
+								className="text-destructive focus:text-destructive"
+							>
+								<Link href="/dashboard/settings/cloud-servers">
+									<Trash2 className="size-4" />
+									Terminate in Billing
+								</Link>
+							</DropdownMenuItem>
+						</>
+					)}
+					{permissions?.server.delete && !server.isCloudServer && (
 						<>
 							<DropdownMenuSeparator />
 							<DeleteServerModal

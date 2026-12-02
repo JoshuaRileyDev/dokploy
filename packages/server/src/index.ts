@@ -19,6 +19,9 @@ export * from "./services/certificate";
 export * from "./services/cloud-compare";
 export * from "./services/cloud-costs";
 export * from "./services/cloud-provider";
+// utils/cloud-providers has its own provider-level CloudServer; the package root exposes the DB record.
+export type { CloudServer } from "./services/cloud-server";
+export * from "./services/cloud-server";
 export * from "./services/cloud-volumes";
 export * from "./services/cluster";
 export * from "./services/compose";

@@ -56,6 +56,7 @@ const mockCheckServiceAccess = vi.hoisted(() => vi.fn());
 const mockFindWorkflowLogOrganizationId = vi.hoisted(() => vi.fn());
 const mockCheckPermission = vi.hoisted(() => vi.fn());
 vi.mock("@dokploy/server", () => ({
+	isAuditStreamEnabled: () => false,
 	IS_CLOUD: false,
 	validateRequest: mockValidateRequest,
 	findServerById: mockFindServerById,

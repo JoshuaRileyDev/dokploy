@@ -4,6 +4,9 @@ import {
 	createSshKey,
 	defaultCommand,
 	deleteServer,
+	findCloudServerByServerId,
+	findCloudServerIds,
+	findPlanServersByUserId,
 	findServerById,
 	findUserById,
 	forgetServerStorage,
@@ -74,7 +77,6 @@ import {
 	mariadb,
 	mongo,
 	mysql,
-	organization,
 	postgres,
 	redis,
 	resolveServerRoles,
@@ -87,7 +89,6 @@ import {
 	readServerSetupLog,
 } from "@/server/utils/connect-server";
 import { applyDockerCleanupSchedule } from "@/server/utils/docker-cleanup";
-import { canConnectFirstServer } from "@/server/utils/first-server";
 
 // Users without server.read only get what the server pickers render
 const toServerOptions = async (
@@ -215,10 +216,7 @@ export const serverRouter = createTRPCRouter({
 		.input(apiGenerateConnectCommand)
 		.mutation(async ({ ctx, input }) => {
 			const onboarding = IS_CLOUD && input.onboarding;
-			const allowed = onboarding
-				? await canConnectFirstServer(ctx.user.ownerId)
-				: await canOwnerCreateMoreServers(ctx.user.ownerId);
-			if (!allowed) {
+			if (!(await canOwnerCreateMoreServers(ctx.user.ownerId))) {
 				throw new TRPCError({
 					code: "BAD_REQUEST",
 					message: "You cannot create more servers",
@@ -315,7 +313,10 @@ export const serverRouter = createTRPCRouter({
 				});
 			}
 
-			return redactServerSshKey(server);
+			return {
+				...redactServerSshKey(server),
+				isCloudServer: !!(await findCloudServerByServerId(server.serverId)),
+			};
 		}),
 	storage: withPermission("server", "read")
 		.input(
@@ -418,7 +419,12 @@ export const serverRouter = createTRPCRouter({
 			.orderBy(desc(server.createdAt))
 			.groupBy(server.serverId);
 
-		return result.filter((s) => accessibleIds.has(s.serverId));
+		const cloudServerIds = await findCloudServerIds(
+			ctx.session.activeOrganizationId,
+		);
+		return result
+			.filter((s) => accessibleIds.has(s.serverId))
+			.map((s) => ({ ...s, isCloudServer: cloudServerIds.has(s.serverId) }));
 	}),
 	allForPermissions: withPermission("member", "update")
 		.use(async ({ ctx, next }) => {
@@ -444,16 +450,8 @@ export const serverRouter = createTRPCRouter({
 			});
 		}),
 	count: protectedProcedure.query(async ({ ctx }) => {
-		const organizations = await db.query.organization.findMany({
-			where: eq(organization.ownerId, ctx.user.id),
-			with: {
-				servers: true,
-			},
-		});
-
-		const servers = organizations.flatMap((org) => org.servers);
-
-		return servers.length ?? 0;
+		const servers = await findPlanServersByUserId(ctx.user.id);
+		return servers.length;
 	}),
 	withSSHKey: protectedProcedure.query(({ ctx }) =>
 		findServersWithRole(ctx, "deploy"),
@@ -687,6 +685,14 @@ export const serverRouter = createTRPCRouter({
 					});
 				}
 
+				if (await findCloudServerByServerId(input.serverId)) {
+					throw new TRPCError({
+						code: "BAD_REQUEST",
+						message:
+							"This server is a Cloud Server. Terminate it from Billing → Cloud Servers.",
+					});
+				}
+
 				const activeServers = await haveActiveServices(input.serverId);
 
 				if (activeServers) {
@@ -763,6 +769,22 @@ export const serverRouter = createTRPCRouter({
 						}
 					}
 				}
+
+				// Connection settings belong to the droplet; changing them would orphan the server the customer pays for.
+				if (
+					(await findCloudServerByServerId(input.serverId)) &&
+					(input.ipAddress !== server.ipAddress ||
+						input.port !== server.port ||
+						input.username !== server.username ||
+						input.sshKeyId !== server.sshKeyId)
+				) {
+					throw new TRPCError({
+						code: "BAD_REQUEST",
+						message:
+							"The IP, port, username and SSH key of a Cloud Server can't be changed.",
+					});
+				}
+
 				await assertSshKeyInOrganization(
 					input.sshKeyId,
 					ctx.session.activeOrganizationId,

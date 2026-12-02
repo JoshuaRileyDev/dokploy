@@ -107,6 +107,7 @@ ${command ?? "wait $MONGOD_PID"}`;
 		StopGracePeriod,
 		EndpointSpec,
 		Ulimits,
+		LogDriver,
 	} = generateConfigContainer(mongo);
 
 	const resources = guardResources(
@@ -179,6 +180,7 @@ ${command ?? "wait $MONGOD_PID"}`;
 					}),
 				},
 			},
+			...(LogDriver && { LogDriver }),
 			Networks: resolvedNetworks,
 			RestartPolicy,
 			Placement,

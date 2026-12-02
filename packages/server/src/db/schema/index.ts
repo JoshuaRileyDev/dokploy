@@ -7,6 +7,7 @@ export * from "./bitbucket";
 export * from "./boat";
 export * from "./certificate";
 export * from "./cloud-provider";
+export * from "./cloud-server";
 export * from "./compose";
 export * from "./deployment";
 export * from "./destination";

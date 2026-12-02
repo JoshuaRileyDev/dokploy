@@ -65,6 +65,7 @@ export const buildLibsql = async (rawLibsql: LibsqlNested) => {
 		Mode,
 		RollbackConfig,
 		UpdateConfig,
+		LogDriver,
 	} = generateConfigContainer(libsql);
 	const resources = guardResources(
 		calculateResources({
@@ -121,6 +122,7 @@ export const buildLibsql = async (rawLibsql: LibsqlNested) => {
 					}),
 				},
 			},
+			...(LogDriver && { LogDriver }),
 			Networks: resolvedNetworks,
 			RestartPolicy,
 			Placement,

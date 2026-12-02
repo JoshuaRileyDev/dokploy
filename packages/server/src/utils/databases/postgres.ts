@@ -60,6 +60,7 @@ export const buildPostgres = async (rawPostgres: PostgresNested) => {
 		StopGracePeriod,
 		EndpointSpec,
 		Ulimits,
+		LogDriver,
 	} = generateConfigContainer(postgres);
 	const resources = guardResources(
 		calculateResources({
@@ -121,6 +122,7 @@ export const buildPostgres = async (rawPostgres: PostgresNested) => {
 					}),
 				},
 			},
+			...(LogDriver && { LogDriver }),
 			Networks: resolvedNetworks,
 			RestartPolicy,
 			Placement,
