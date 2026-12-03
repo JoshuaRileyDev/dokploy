@@ -4,6 +4,8 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
+	renameSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -13,6 +15,8 @@ import {
 	type ActRunScriptInput,
 	buildActRunScript,
 	buildBootScript,
+	buildGitCacheScript,
+	gitCacheDir,
 	type RepositoryCheckout,
 	startBootScriptCommands,
 	waitForBootTask,
@@ -39,11 +43,20 @@ const checkout = (cloneUrl = `file://${source}`): RepositoryCheckout => ({
 const bash = (script: string) =>
 	spawnSync("bash", ["-c", script], { cwd: root, env, encoding: "utf8" });
 
-const boot = (prepareScript: string, cloneUrl?: string) => {
+const boot = (
+	prepareScript: string,
+	cloneUrl?: string,
+	gitCacheRoot?: string,
+) => {
 	const scriptPath = path.join(root, "boot.sh");
 	writeFileSync(
 		scriptPath,
-		buildBootScript({ bootDir, checkout: checkout(cloneUrl), prepareScript }),
+		buildBootScript({
+			bootDir,
+			checkout: checkout(cloneUrl),
+			prepareScript,
+			gitCacheRoot,
+		}),
 	);
 	const started = bash(startBootScriptCommands(bootDir, scriptPath).join("\n"));
 	expect(started.status).toBe(0);
@@ -91,6 +104,9 @@ beforeEach(() => {
 	mkdirSync(bin);
 	writeFileSync(path.join(bin, "act"), "#!/bin/sh\nexit 0\n");
 	chmodSync(path.join(bin, "act"), 0o755);
+	// The scripts run on Linux; macOS has no timeout.
+	writeFileSync(path.join(bin, "timeout"), '#!/bin/sh\nshift\nexec "$@"\n');
+	chmodSync(path.join(bin, "timeout"), 0o755);
 	env = {
 		...process.env,
 		PATH: `${bin}:${process.env.PATH}`,
@@ -143,5 +159,91 @@ describe("boot-time checkout", () => {
 		expect(result.stderr).toContain("docker broke");
 		expect(result.stderr).toContain("Preparing the machine failed");
 		expect(result.status).not.toBe(0);
+	});
+});
+
+describe("git cache", () => {
+	const REMOTE = "https://github.com/acme/widgets.git";
+
+	// Caches the source's main branch where a checkout of REMOTE looks for it.
+	const buildCache = (cacheRoot: string) => {
+		const built = bash(
+			buildGitCacheScript(cacheRoot, [
+				{ remoteUrl: `file://${source}`, branch: "main", token: "ghs_cache" },
+			]),
+		);
+		expect(built.stdout).toContain("Cached");
+		const dir = gitCacheDir(cacheRoot, REMOTE);
+		mkdirSync(path.dirname(dir), { recursive: true });
+		renameSync(gitCacheDir(cacheRoot, `file://${source}`), dir);
+		return dir;
+	};
+
+	const packObjects = (repo: string, pack: string) =>
+		execFileSync("git", ["show-index"], {
+			input: execFileSync("cat", [path.join(repo, ".git/objects/pack", pack)]),
+			encoding: "utf8",
+		});
+
+	it("fetches only what changed since the cached commit", () => {
+		writeFileSync(path.join(source, "big.txt"), "x".repeat(100_000));
+		git(source, "add", ".");
+		git(source, "commit", "-q", "-m", "big");
+		const bigBlob = git(source, "rev-parse", "HEAD:big.txt");
+		const cacheRoot = path.join(root, "git-cache");
+		const cache = buildCache(cacheRoot);
+		expect(
+			readdirSync(path.join(cache, "objects/pack")).length,
+		).toBeGreaterThan(0);
+		expect(
+			execFileSync("git", ["-C", cache, "config", "--list"], {
+				encoding: "utf8",
+			}),
+		).not.toContain("ghs_cache");
+
+		writeFileSync(path.join(source, "README.md"), "changed\n");
+		git(source, "commit", "-q", "-am", "change");
+		sha = git(source, "rev-parse", "HEAD");
+
+		boot("true", undefined, cacheRoot);
+		const { result, repo } = run();
+		expect(result.status).toBe(0);
+		expect(result.stdout).toContain("while the machine started");
+		expect(git(repo, "rev-parse", "HEAD")).toBe(sha);
+		expect(git(repo, "show", "HEAD:README.md")).toBe("changed");
+		expect(git(repo, "cat-file", "-t", bigBlob)).toBe("blob");
+		expect(git(repo, "for-each-ref", "refs/dokploy")).toBe("");
+		const cachePacks = new Set(readdirSync(path.join(cache, "objects/pack")));
+		const fetched = readdirSync(path.join(repo, ".git/objects/pack")).filter(
+			(file) => file.endsWith(".idx") && !cachePacks.has(file),
+		);
+		for (const idx of fetched) {
+			expect(packObjects(repo, idx)).not.toContain(bigBlob);
+		}
+		expect(spawnSync("git", ["-C", repo, "fsck"], { env }).status).toBe(0);
+	});
+
+	it("checks out normally without a cache, or with a broken one", () => {
+		const cacheRoot = path.join(root, "git-cache");
+		const cache = buildCache(cacheRoot);
+		rmSync(path.join(cache, "objects"), { recursive: true });
+		boot("true", undefined, cacheRoot);
+		const { result, repo } = run();
+		expect(result.status).toBe(0);
+		expect(git(repo, "rev-parse", "HEAD")).toBe(sha);
+	});
+
+	it("skips a repository it can't fetch", () => {
+		const cacheRoot = path.join(root, "git-cache");
+		const built = bash(
+			buildGitCacheScript(cacheRoot, [
+				{ remoteUrl: `file://${root}/missing`, branch: "main", token: "t" },
+			]),
+		);
+		expect(built.status).toBe(0);
+		expect(built.stdout).toContain("Couldn't cache");
+		expect(existsSync(gitCacheDir(cacheRoot, `file://${root}/missing`))).toBe(
+			false,
+		);
 	});
 });
