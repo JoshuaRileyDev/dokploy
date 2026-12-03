@@ -12,11 +12,13 @@ const schema = z.object({
 });
 
 /** Long-polls for a run: holds the request open up to waitSeconds so idle runners don't hammer Dokploy. */
-export default runnerEndpoint(schema, async ({ req, res, body, runner }) => {
+export default runnerEndpoint(schema, async ({ res, body, runner }) => {
 	const deadline = Date.now() + body.waitSeconds * 1000;
 	let closed = false;
-	req.on("close", () => {
-		closed = true;
+	// req's "close" has already fired by now (once the body was read), so only res reports a runner
+	// that went away; claiming a run for it would hand the run to nobody.
+	res.on("close", () => {
+		if (!res.writableEnded) closed = true;
 	});
 	while (!closed) {
 		const claimed = await claimRunForRunner(runner, body.workDir);
