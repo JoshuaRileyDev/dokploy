@@ -53,6 +53,20 @@ globalForRunners.__dokployRunnerRunsQueued ??=
 	new EventEmitter().setMaxListeners(0);
 const runnerRunsQueued = globalForRunners.__dokployRunnerRunsQueued;
 
+// A runner reports output or a heartbeat at least every 5s while it runs something.
+const UNACKNOWLEDGED_CLAIM_MS = 60 * 1000;
+
+// Claims this process handed to a long-lived runner, and the runs it has heard from since. A claim
+// whose response never reached the runner leaves the run in progress with nobody running it.
+const globalForClaims = globalThis as unknown as {
+	__dokployRunnerHandedOut?: Set<string>;
+	__dokployRunnerReported?: Set<string>;
+};
+globalForClaims.__dokployRunnerHandedOut ??= new Set();
+globalForClaims.__dokployRunnerReported ??= new Set();
+const handedOut = globalForClaims.__dokployRunnerHandedOut;
+const reported = globalForClaims.__dokployRunnerReported;
+
 /** Wakes runners waiting in a claim request, so they don't wait for the next poll. */
 export const notifyRunnerRunQueued = () => runnerRunsQueued.emit("queued");
 
@@ -541,7 +555,44 @@ export const finishRunnerRun = async (
 		await recording?.recorder.finish(result);
 	} finally {
 		recorders.delete(workflowRunId);
+		handedOut.delete(workflowRunId);
+		reported.delete(workflowRunId);
 	}
+};
+
+/**
+ * A long-lived runner asks for work only when it's idle, so a run still in progress on it was lost:
+ * its claim response never arrived, or the runner restarted mid-run. A run it never reported on is
+ * handed over again; one it had started is failed rather than started a second time. After a
+ * Dokploy restart there's no telling which, so those fail too.
+ */
+const recoverLostRunnerRun = async (runner: WorkflowRunner) => {
+	const lost = await db.query.workflowRuns.findMany({
+		where: and(
+			eq(workflowRuns.status, "in_progress"),
+			eq(workflowRuns.workflowRunnerId, runner.workflowRunnerId),
+			lt(
+				workflowRuns.startedAt,
+				new Date(Date.now() - UNACKNOWLEDGED_CLAIM_MS).toISOString(),
+			),
+		),
+		columns: { workflowRunId: true, cancelRequested: true },
+		orderBy: workflowRuns.startedAt,
+	});
+	for (const run of lost) {
+		const neverStarted =
+			handedOut.has(run.workflowRunId) && !reported.has(run.workflowRunId);
+		if (neverStarted && !run.cancelRequested) return run.workflowRunId;
+		await finishRunnerRun(run.workflowRunId, {
+			exitCode: 1,
+			cancelled: run.cancelRequested,
+			errorMessage: run.cancelRequested
+				? null
+				: `Runner ${runner.name} stopped running this run without reporting a result; it may have restarted.`,
+		});
+		notifyRunnerRunQueued();
+	}
+	return null;
 };
 
 /** Atomically assigns the oldest queued run this runner can take, and returns the script to run it. */
@@ -550,8 +601,8 @@ export const claimRunForRunner = async (
 	workDir: string,
 ) => {
 	if (runner.ephemeralRunId) return claimEphemeralRun(runner);
-	const logPath = (runId: string) =>
-		path.join(workflowLogsDirectory(runId), "run.log");
+	const lost = await recoverLostRunnerRun(runner);
+	if (lost) return handOverRunnerRun(runner, lost, workDir, true);
 	const claimed = await db.execute<{ workflowRunId: string }>(sql`
 		UPDATE ${workflowRuns}
 		SET "status" = 'in_progress',
@@ -586,18 +637,35 @@ export const claimRunForRunner = async (
 
 	await db
 		.update(workflowRuns)
-		.set({ logPath: logPath(workflowRunId) })
+		.set({
+			logPath: path.join(workflowLogsDirectory(workflowRunId), "run.log"),
+		})
 		.where(eq(workflowRuns.workflowRunId, workflowRunId));
 	syncWorkflowCheckRun(workflowRunId);
-
 	recorders.delete(workflowRunId);
+	return handOverRunnerRun(runner, workflowRunId, workDir, false);
+};
+
+/** Builds the script for a run claimed by a long-lived runner. */
+const handOverRunnerRun = async (
+	runner: WorkflowRunner,
+	workflowRunId: string,
+	workDir: string,
+	again: boolean,
+) => {
 	const recording = await recordingFor(workflowRunId);
 	if (!recording) return null;
 	const { recorder } = recording;
 	try {
 		const { scriptInput, maskValues } = await prepareRunInputs(recorder.run);
 		recorder.setMaskValues(maskValues);
-		await recorder.mark("inputs_ready");
+		if (again) {
+			recorder.log(
+				`Runner ${runner.name} didn't receive this run, so it's being handed over again`,
+			);
+		} else {
+			await recorder.mark("inputs_ready");
+		}
 		recorder.log(
 			`Running ${recorder.run.workflowPath} at ${recorder.run.sha.slice(0, 7)} on runner ${runner.name}`,
 		);
@@ -606,6 +674,7 @@ export const claimRunForRunner = async (
 			baseDir: workDir,
 			platformImages: runnerPlatformImages(runner.labels),
 		});
+		handedOut.add(workflowRunId);
 		return {
 			workflowRunId,
 			workflowName: recorder.run.workflowName,
@@ -647,6 +716,7 @@ export const recordRunnerEvents = async (
 ) => {
 	const run = await findRunnerRun(runner, workflowRunId);
 	if (run.status !== "in_progress") return { cancel: true };
+	reported.add(workflowRunId);
 	const recording = await recordingFor(workflowRunId);
 	if (!recording) return { cancel: true };
 	if (run.cancelRequested) recording.recorder.markAborting();
