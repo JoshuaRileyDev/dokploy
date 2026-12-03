@@ -128,10 +128,72 @@ export const buildActArgs = (input: ActRunScriptInput, dir: string) => {
 };
 
 /** Fetches the commit into the current (empty) directory and checks it out. */
-const checkoutCommands = (input: RepositoryCheckout) => [
+// The ref the cache's commit lives at, in the cache and while it seeds a checkout.
+const GIT_CACHE_REF = "refs/dokploy/cache";
+
+/** Where a machine keeps the cached objects of a repository, keyed by its token-free remote URL. */
+export const gitCacheDir = (cacheRoot: string, remoteUrl: string) => {
+	const { host, pathname } = new URL(remoteUrl);
+	return `${cacheRoot}/${host}${pathname.replace(/\.git$/, "")}.git`;
+};
+
+/**
+ * Builds a shallow, single-pack copy of each repository's default branch, for checkouts to seed
+ * from. A failed repository is skipped: its runs fetch everything, as without a cache.
+ */
+export const buildGitCacheScript = (
+	cacheRoot: string,
+	repositories: { remoteUrl: string; branch: string; token: string }[],
+) => {
+	const lines = [
+		`rm -rf ${quote([cacheRoot])}`,
+		`mkdir -p ${quote([cacheRoot])}`,
+	];
+	for (const { remoteUrl, branch, token } of repositories) {
+		const dir = quote([gitCacheDir(cacheRoot, remoteUrl)]);
+		// A header rather than a token in the URL, so neither the cache's config nor git's errors hold it.
+		const auth = quote([
+			`http.extraHeader=Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`,
+		]);
+		lines.push(
+			`if git init -q --bare ${dir} \\`,
+			// Into a ref: repack drops objects only FETCH_HEAD points at.
+			`  && timeout 300 git -C ${dir} -c ${auth} fetch -q --depth 1 ${quote([remoteUrl, `+refs/heads/${branch}:${GIT_CACHE_REF}`])} \\`,
+			`  && git -C ${dir} repack -a -d -q; then`,
+			`  echo ${quote([`Cached ${remoteUrl.replace(/^https:\/\//, "")}`])}`,
+			"else",
+			`  rm -rf ${dir}`,
+			`  echo ${quote([`Couldn't cache ${remoteUrl.replace(/^https:\/\//, "")}`])}`,
+			"fi",
+		);
+	}
+	return lines.join("\n");
+};
+
+/**
+ * Gives a new repository the cache's objects and tells git it has the cache's commit, so the fetch
+ * only transfers what changed since. Hard links, because act copies the checkout, objects and all,
+ * into job containers, which alternates wouldn't survive.
+ */
+const seedFromGitCache = (cacheDir: string) => {
+	const cache = quote([cacheDir]);
+	return [
+		`if [ -f ${cache}/shallow ] && cache_commit=$(git -C ${cache} rev-parse -q --verify ${GIT_CACHE_REF}); then`,
+		`  for pack in ${cache}/objects/pack/pack-*; do ln "$pack" .git/objects/pack/ 2>/dev/null || cp "$pack" .git/objects/pack/; done`,
+		`  cat ${cache}/shallow >> .git/shallow`,
+		`  git update-ref ${GIT_CACHE_REF} "$cache_commit"`,
+		"fi",
+	];
+};
+
+const checkoutCommands = (input: RepositoryCheckout, cacheDir?: string) => [
 	"git init -q",
 	`git remote add origin ${quote([input.cloneUrl])}`,
+	...(cacheDir ? seedFromGitCache(cacheDir) : []),
 	`git fetch -q --depth 1 origin ${quote([input.sha])}`,
+	...(cacheDir
+		? [`git update-ref -d ${GIT_CACHE_REF} 2>/dev/null || true`]
+		: []),
 	// act copies the checkout into the job container without empty directories, and git
 	// doesn't recognise a .git with no refs/ as a repository, so there has to be a ref file.
 	...(input.branch
@@ -154,10 +216,13 @@ export const buildBootScript = ({
 	bootDir,
 	checkout,
 	prepareScript,
+	gitCacheRoot,
 }: {
 	bootDir: string;
 	checkout: RepositoryCheckout;
 	prepareScript: string;
+	/** Seeds the checkout from the repository's cache there, when the machine has one. */
+	gitCacheRoot?: string;
 }) => {
 	const task = (name: string, script: string) => {
 		const exitFile = quote([`${bootDir}/${name}.exit`]);
@@ -179,7 +244,10 @@ export const buildBootScript = ({
 			[
 				"set -e",
 				`cd ${quote([`${bootDir}/repo`])}`,
-				...checkoutCommands(checkout),
+				...checkoutCommands(
+					checkout,
+					gitCacheRoot && gitCacheDir(gitCacheRoot, checkout.remoteUrl),
+				),
 			].join("\n"),
 		),
 		"wait",

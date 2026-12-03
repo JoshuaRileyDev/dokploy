@@ -3,14 +3,21 @@ import { db } from "@dokploy/server/db";
 import {
 	type apiSaveBoatWorkflowSettings,
 	boatSettings,
+	workflowRepositories,
 	workflowRuns,
 } from "@dokploy/server/db/schema";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { BoatClient } from "../utils/boat/client";
 import {
+	authGithub,
+	getGithubToken,
+	normalizeGithubUrl,
+} from "../utils/providers/github";
+import {
 	ACT_VERSION,
 	buildBootScript,
+	buildGitCacheScript,
 	buildWarmActionCacheScript,
 	type RepositoryCheckout,
 	startBootScriptCommands,
@@ -65,7 +72,7 @@ export const boatPlatformImages = (onSandbox: boolean) =>
 
 const DOCKER_CHECK_IMAGE = "ubuntu:24.04";
 
-const buildSnapshotScript = (keyComment: string) =>
+const buildSnapshotScript = (keyComment: string, gitCacheScript = "") =>
 	[
 		"set -euo pipefail",
 		`echo "Installing act ${ACT_VERSION}"`,
@@ -88,6 +95,10 @@ const buildSnapshotScript = (keyComment: string) =>
 		`docker rmi -f ${DOCKER_CHECK_IMAGE} >/dev/null`,
 		'echo "Caching common actions"',
 		buildWarmActionCacheScript(),
+		// Repositories differ per organization and change between refreshes, so they're kept out of
+		// the snapshot's name (which hashes this script without them).
+		'echo "Caching recently run repositories"',
+		gitCacheScript,
 		'echo "Installing the Dokploy runner"',
 		installRunnerBundleScript(),
 		`${BOAT_RUNNER_CLI} --version`,
@@ -123,6 +134,7 @@ export const isCurrentBoatSnapshotName = (name: string | null) => {
 const RUN_RUNNER_CONFIG = "/home/user/.dokploy-run/runner.json";
 const RUN_BOOT_SCRIPT = "/home/user/.dokploy-run/boot.sh";
 export const BOAT_BOOT_DIR = "/home/user/.dokploy-run/boot";
+const BOAT_GIT_CACHE_ROOT = "/home/user/dokploy-git";
 
 /**
  * What a run's sandbox needs to start its runner: Boat writes the files and runs the script once
@@ -149,6 +161,7 @@ export const boatRunRunnerSetup = (
 				bootDir: BOAT_BOOT_DIR,
 				checkout,
 				prepareScript: BOAT_PREPARE_DOCKER_SCRIPT,
+				gitCacheRoot: BOAT_GIT_CACHE_ROOT,
 			}),
 		},
 	],
@@ -176,6 +189,67 @@ const hasCurrentSnapshot = (settings: BoatSettings) =>
 	settings.workflowSnapshotStatus === "ready" &&
 	settings.workflowSnapshotName === boatSnapshotName();
 
+const GIT_CACHE_MAX_REPOSITORIES = 10;
+const GIT_CACHE_RECENT_MS = 30 * 24 * 60 * 60 * 1000;
+
+/**
+ * The repositories whose default branch the snapshot keeps a shallow copy of, so a run's fetch only
+ * transfers what changed since the last refresh: the ones with the most Boat runs lately.
+ */
+const gitCacheRepositories = async (
+	organizationId: string,
+	log: (line: string) => void,
+) => {
+	const busiest = await db
+		.select({ workflowRepositoryId: workflowRuns.workflowRepositoryId })
+		.from(workflowRuns)
+		.innerJoin(
+			workflowRepositories,
+			eq(
+				workflowRepositories.workflowRepositoryId,
+				workflowRuns.workflowRepositoryId,
+			),
+		)
+		.where(
+			and(
+				eq(workflowRepositories.organizationId, organizationId),
+				eq(workflowRuns.runsOnBoat, true),
+				gte(
+					workflowRuns.createdAt,
+					new Date(Date.now() - GIT_CACHE_RECENT_MS).toISOString(),
+				),
+			),
+		)
+		.groupBy(workflowRuns.workflowRepositoryId)
+		.orderBy(desc(sql`count(*)`))
+		.limit(GIT_CACHE_MAX_REPOSITORIES);
+	if (busiest.length === 0) return [];
+	const repositories = await db.query.workflowRepositories.findMany({
+		where: inArray(
+			workflowRepositories.workflowRepositoryId,
+			busiest.map((row) => row.workflowRepositoryId),
+		),
+		with: { github: true },
+	});
+	const cached = [];
+	for (const repository of repositories) {
+		if (!repository.github) continue;
+		const base = new URL(normalizeGithubUrl(repository.github.githubUrl));
+		try {
+			cached.push({
+				remoteUrl: `${base.origin}/${repository.owner}/${repository.repository}.git`,
+				branch: repository.defaultBranch,
+				token: await getGithubToken(authGithub(repository.github)),
+			});
+		} catch (error) {
+			log(
+				`Not caching ${repository.owner}/${repository.repository}: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+	}
+	return cached;
+};
+
 const buildSnapshot = async (
 	settings: BoatSettings,
 	name: string,
@@ -197,7 +271,13 @@ const buildSnapshot = async (
 		};
 		const exitCode = await runRemoteScript({
 			target,
-			script: buildSnapshotScript(key.comment),
+			script: buildSnapshotScript(
+				key.comment,
+				buildGitCacheScript(
+					BOAT_GIT_CACHE_ROOT,
+					await gitCacheRepositories(settings.organizationId, log),
+				),
+			),
 			onStdout: (chunk) => {
 				collect(chunk);
 				for (const line of chunk.split("\n").filter(Boolean)) log(line);
