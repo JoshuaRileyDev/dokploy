@@ -153,15 +153,30 @@ describe("Boat run sandboxes", () => {
 		const { boatRunRunnerSetup, BOAT_RUNS_DIR } = await import(
 			"@dokploy/server/services/workflow-boat"
 		);
-		const setup = boatRunRunnerSetup({
-			url: "https://dokploy.example.com",
-			workflowRunnerId: "r1",
-			name: "Boat: repo ci #1",
-			labels: ["ubuntu-latest"],
-			token: "dkr_secret",
-		});
-		expect(setup.files).toHaveLength(1);
-		const [file] = setup.files;
+		const setup = boatRunRunnerSetup(
+			{
+				url: "https://dokploy.example.com",
+				workflowRunnerId: "r1",
+				name: "Boat: repo ci #1",
+				labels: ["ubuntu-latest"],
+				token: "dkr_secret",
+			},
+			{
+				cloneUrl: "https://x-access-token:ghs_secret@github.com/acme/w.git",
+				remoteUrl: "https://github.com/acme/w.git",
+				sha: "b".repeat(40),
+				ref: "refs/heads/main",
+				branch: "main",
+			},
+		);
+		expect(setup.files).toHaveLength(2);
+		const [file, boot] = setup.files;
+		expect(boot!.content).toContain("ghs_secret");
+		expect(setup.setupScript).not.toContain("ghs_secret");
+		// The checkout starts before the runner does, so it overlaps the claim.
+		expect(setup.setupScript.indexOf(boot!.path)).toBeLessThan(
+			setup.setupScript.indexOf("start --once"),
+		);
 		expect(file!.path.startsWith("/home/user/")).toBe(true);
 		expect(JSON.parse(file!.content)).toMatchObject({
 			url: "https://dokploy.example.com",

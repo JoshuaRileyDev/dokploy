@@ -51,7 +51,14 @@ export type ActRunScriptInput = {
 	prepareScript?: string;
 	/** Remote actions to seed into act's cache while the repository is fetched (with `managedCache`). */
 	seedActions?: string[];
+	/** The machine's boot script already fetched the repository there (see `buildBootScript`). */
+	bootDir?: string;
 };
+
+export type RepositoryCheckout = Pick<
+	ActRunScriptInput,
+	"cloneUrl" | "remoteUrl" | "sha" | "ref" | "branch"
+>;
 
 /** Printed by run scripts at setup milestones and turned into timings by the run recorder. */
 export const SETUP_TIMING_PREFIX = "::dokploy-setup-timing::";
@@ -120,6 +127,113 @@ export const buildActArgs = (input: ActRunScriptInput, dir: string) => {
 	return args;
 };
 
+/** Fetches the commit into the current (empty) directory and checks it out. */
+const checkoutCommands = (input: RepositoryCheckout) => [
+	"git init -q",
+	`git remote add origin ${quote([input.cloneUrl])}`,
+	`git fetch -q --depth 1 origin ${quote([input.sha])}`,
+	// act copies the checkout into the job container without empty directories, and git
+	// doesn't recognise a .git with no refs/ as a repository, so there has to be a ref file.
+	...(input.branch
+		? [`git checkout -q -B ${quote([input.branch])} FETCH_HEAD`]
+		: [
+				`git update-ref ${quote([input.ref])} FETCH_HEAD`,
+				"git checkout -q FETCH_HEAD",
+			]),
+	`git remote set-url origin ${quote([input.remoteUrl])}`,
+];
+
+const BOOT_SCRIPT_PID = "pid";
+
+/**
+ * Work a Boat sandbox starts the moment it boots, before its runner has even claimed the run: the
+ * checkout, and the Docker restart the snapshot needs. Each task leaves `<task>.log` and, once
+ * done, `<task>.exit` in `bootDir` for the run script to wait on.
+ */
+export const buildBootScript = ({
+	bootDir,
+	checkout,
+	prepareScript,
+}: {
+	bootDir: string;
+	checkout: RepositoryCheckout;
+	prepareScript: string;
+}) => {
+	const task = (name: string, script: string) => {
+		const exitFile = quote([`${bootDir}/${name}.exit`]);
+		return [
+			"{",
+			`  (\n${script}\n) > ${quote([`${bootDir}/${name}.log`])} 2>&1`,
+			// Written whole, so a waiter never reads an empty exit code.
+			`  echo $? > ${exitFile}.tmp && mv ${exitFile}.tmp ${exitFile}`,
+			"} &",
+		].join("\n");
+	};
+	return [
+		// The script holds a clone token; bash has it open already.
+		'rm -f "$0"',
+		`mkdir -p ${quote([`${bootDir}/repo`])}`,
+		task("docker", prepareScript),
+		task(
+			"checkout",
+			[
+				"set -e",
+				`cd ${quote([`${bootDir}/repo`])}`,
+				...checkoutCommands(checkout),
+			].join("\n"),
+		),
+		"wait",
+	].join("\n");
+};
+
+/** Starts the boot script in the background; its pid lets waiters tell a crashed boot from a slow one. */
+export const startBootScriptCommands = (
+	bootDir: string,
+	scriptPath: string,
+) => [
+	`mkdir -p ${quote([bootDir])}`,
+	`bash ${quote([scriptPath])} >/dev/null 2>&1 &`,
+	`echo $! > ${quote([`${bootDir}/${BOOT_SCRIPT_PID}`])}`,
+];
+
+/** Waits for a boot task and prints its output; succeeds only if the task did. */
+export const waitForBootTask = (bootDir: string, name: string) => {
+	const exitFile = quote([`${bootDir}/${name}.exit`]);
+	const pidFile = quote([`${bootDir}/${BOOT_SCRIPT_PID}`]);
+	return [
+		"boot_status=",
+		"while :; do",
+		`  if [ -f ${exitFile} ]; then cat ${quote([`${bootDir}/${name}.log`])}; boot_status=$(cat ${exitFile}); break; fi`,
+		`  if ! kill -0 "$(cat ${pidFile} 2>/dev/null)" 2>/dev/null && [ ! -f ${exitFile} ]; then`,
+		`    echo "The machine's boot script stopped before its ${name} step finished"; boot_status=1; break`,
+		"  fi",
+		"  sleep 0.1",
+		"done",
+		'[ "$boot_status" = 0 ]',
+	].join("\n");
+};
+
+// A boot checkout that failed, or fetched something else, is replaced by a normal fetch.
+const checkoutFromBoot = (
+	input: RepositoryCheckout,
+	bootDir: string,
+	repoDir: string,
+) => {
+	const bootRepo = quote([`${bootDir}/repo`]);
+	return [
+		`if (\n${waitForBootTask(bootDir, "checkout")}\n) && [ "$(git -C ${bootRepo} rev-parse HEAD 2>/dev/null)" = ${quote([input.sha])} ] && rmdir ${quote([repoDir])} && mv ${bootRepo} ${quote([repoDir])}; then`,
+		`  cd ${quote([repoDir])}`,
+		`  echo "Fetched ${input.sha.slice(0, 7)} while the machine started"`,
+		"else",
+		// A fetch that failed partway leaves the clone token in the repository's config.
+		`  rm -rf ${bootRepo}`,
+		`  mkdir -p ${quote([repoDir])} && cd ${quote([repoDir])}`,
+		`  echo "Fetching ${input.sha.slice(0, 7)} again"`,
+		...checkoutCommands(input).map((command) => `  ${command}`),
+		"fi",
+	];
+};
+
 export const buildActRunScript = (input: ActRunScriptInput) => {
 	const dir = runDirectory(input.runId, input.baseDir);
 	const repoDir = `${dir}/repo`;
@@ -138,20 +252,13 @@ export const buildActRunScript = (input: ActRunScriptInput) => {
 			`(\n${task}\n) > ${quote([`${dir}/background-${index}.log`])} 2>&1 &`,
 			`BACKGROUND_${index}=$!`,
 		]),
-		`cd ${quote([repoDir])}`,
-		"git init -q",
-		`git remote add origin ${quote([input.cloneUrl])}`,
-		`echo "Fetching ${input.sha.slice(0, 7)}"`,
-		`git fetch -q --depth 1 origin ${quote([input.sha])}`,
-		// act copies the checkout into the job container without empty directories, and git
-		// doesn't recognise a .git with no refs/ as a repository, so there has to be a ref file.
-		...(input.branch
-			? [`git checkout -q -B ${quote([input.branch])} FETCH_HEAD`]
+		...(input.bootDir
+			? checkoutFromBoot(input, input.bootDir, repoDir)
 			: [
-					`git update-ref ${quote([input.ref])} FETCH_HEAD`,
-					"git checkout -q FETCH_HEAD",
+					`cd ${quote([repoDir])}`,
+					`echo "Fetching ${input.sha.slice(0, 7)}"`,
+					...checkoutCommands(input),
 				]),
-		`git remote set-url origin ${quote([input.remoteUrl])}`,
 		setupTiming("repository_ready"),
 		...backgroundTasks.flatMap((_, index) => {
 			const log = quote([`${dir}/background-${index}.log`]);

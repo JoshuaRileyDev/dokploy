@@ -58,6 +58,16 @@ const listDirectory = async (
 	}
 };
 
+// A run reads its workflow file again at the commit the trigger just read it at, and GitHub's
+// contents API takes a second or more. A file at a commit SHA never changes, so it's kept briefly.
+const WORKFLOW_FILE_CACHE_MS = 15 * 60 * 1000;
+const COMMIT_SHA = /^[0-9a-f]{40}$/;
+const globalForWorkflowFiles = globalThis as unknown as {
+	__dokployWorkflowFiles?: Map<string, { content: string; storedAt: number }>;
+};
+globalForWorkflowFiles.__dokployWorkflowFiles ??= new Map();
+const workflowFiles = globalForWorkflowFiles.__dokployWorkflowFiles;
+
 export const readWorkflowFile = async (
 	octokit: Octokit,
 	owner: string,
@@ -65,6 +75,14 @@ export const readWorkflowFile = async (
 	path: string,
 	ref: string,
 ) => {
+	const key = COMMIT_SHA.test(ref)
+		? `${octokit.request.endpoint.DEFAULTS.baseUrl}|${owner}/${repo}|${ref}|${path}`
+		: null;
+	const now = Date.now();
+	const cached = key ? workflowFiles.get(key) : undefined;
+	if (cached && now - cached.storedAt < WORKFLOW_FILE_CACHE_MS) {
+		return cached.content;
+	}
 	const { data } = await octokit.rest.repos.getContent({
 		owner,
 		repo,
@@ -74,7 +92,16 @@ export const readWorkflowFile = async (
 	if (Array.isArray(data) || data.type !== "file" || !("content" in data)) {
 		throw new Error(`${path} is not a file`);
 	}
-	return Buffer.from(data.content, "base64").toString("utf8");
+	const content = Buffer.from(data.content, "base64").toString("utf8");
+	if (key) {
+		for (const [stored, entry] of workflowFiles) {
+			if (now - entry.storedAt >= WORKFLOW_FILE_CACHE_MS) {
+				workflowFiles.delete(stored);
+			}
+		}
+		workflowFiles.set(key, { content, storedAt: now });
+	}
+	return content;
 };
 
 export const fetchWorkflowFiles = async ({
