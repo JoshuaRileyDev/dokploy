@@ -18,7 +18,11 @@ import {
 	getGithubToken,
 	normalizeGithubUrl,
 } from "../providers/github";
-import { type ActRunScriptInput, SETUP_TIMING_PREFIX } from "./act";
+import {
+	type ActRunScriptInput,
+	type RepositoryCheckout,
+	SETUP_TIMING_PREFIX,
+} from "./act";
 import { ActLogProcessor, jobDisplayName, LineBuffer } from "./act-log";
 import { syncWorkflowCheckRun } from "./check-runs";
 import { readWorkflowFile } from "./github";
@@ -48,14 +52,37 @@ const loadRun = (workflowRunId: string) =>
 
 type LoadedRun = NonNullable<Awaited<ReturnType<typeof loadRun>>>;
 
+const githubOf = (run: LoadedRun) => {
+	const github = run.repository.github;
+	if (!github) throw new Error("The repository's GitHub provider was removed");
+	return github;
+};
+
+const repositoryCheckout = (
+	run: LoadedRun,
+	token: string,
+): RepositoryCheckout => {
+	const base = new URL(normalizeGithubUrl(githubOf(run).githubUrl));
+	const { owner, repository } = run.repository;
+	return {
+		cloneUrl: `${base.protocol}//x-access-token:${token}@${base.host}/${owner}/${repository}.git`,
+		remoteUrl: `${base.origin}/${owner}/${repository}.git`,
+		sha: run.sha,
+		ref: run.ref,
+		branch: run.branch ?? undefined,
+	};
+};
+
+/** What a machine needs to fetch the run's commit, ahead of the rest of its inputs. */
+export const loadRepositoryCheckout = async (run: LoadedRun) =>
+	repositoryCheckout(run, await getGithubToken(authGithub(githubOf(run))));
+
 /** Everything a machine needs to run this workflow with act, plus the values to mask in its output. */
 export const prepareRunInputs = async (
 	run: LoadedRun,
 	{ seedActions = false }: { seedActions?: boolean } = {},
 ) => {
-	const github = run.repository.github;
-	if (!github) throw new Error("The repository's GitHub provider was removed");
-
+	const github = githubOf(run);
 	const octokit = authGithub(github);
 	const base = new URL(normalizeGithubUrl(github.githubUrl));
 	const { owner, repository } = run.repository;
@@ -88,12 +115,8 @@ export const prepareRunInputs = async (
 
 	const scriptInput: Omit<ActRunScriptInput, "baseDir" | "platformImages"> = {
 		runId: run.workflowRunId,
-		cloneUrl: `${base.protocol}//x-access-token:${token}@${base.host}/${owner}/${repository}.git`,
-		remoteUrl: `${base.origin}/${owner}/${repository}.git`,
+		...repositoryCheckout(run, token),
 		githubInstance: base.host === "github.com" ? undefined : base.host,
-		sha: run.sha,
-		ref: run.ref,
-		branch: run.branch ?? undefined,
 		event: run.event,
 		workflowPath: run.workflowPath,
 		targetJob: run.targetJob ?? undefined,

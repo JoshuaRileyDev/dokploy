@@ -1,9 +1,11 @@
+import { sharedInstallationTokenCache } from "@dokploy/server/utils/providers/github";
 import {
 	fetchWorkflowFiles,
 	loadWorkflow,
+	readWorkflowFile,
 } from "@dokploy/server/utils/workflows/github";
 import type { Octokit } from "octokit";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 const VALID = `on: push
 jobs:
@@ -43,7 +45,12 @@ const fakeOctokit = (tree: Record<string, string>, failWith?: number) => {
 		};
 	};
 	return {
-		octokit: { rest: { repos: { getContent } } } as unknown as Octokit,
+		octokit: {
+			rest: { repos: { getContent } },
+			request: {
+				endpoint: { DEFAULTS: { baseUrl: "https://api.github.com" } },
+			},
+		} as unknown as Octokit,
 		calls,
 	};
 };
@@ -128,5 +135,46 @@ describe("loadWorkflow", () => {
 			content: VALID,
 		});
 		expect(loaded.parsed?.name).toBe("deploy");
+	});
+});
+
+describe("readWorkflowFile", () => {
+	it("reads a file at a commit SHA from GitHub once, and a branch every time", async () => {
+		const { octokit, calls } = fakeOctokit({
+			".github/workflows/ci.yml": VALID,
+		});
+		const sha = "c".repeat(40);
+		for (const ref of [sha, sha, "main", "main"]) {
+			await expect(
+				readWorkflowFile(
+					octokit,
+					"acme",
+					"cached",
+					".github/workflows/ci.yml",
+					ref,
+				),
+			).resolves.toBe(VALID);
+		}
+		expect(calls.map((call) => call.ref)).toEqual([sha, "main", "main"]);
+	});
+});
+
+describe("sharedInstallationTokenCache", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("shares tokens between clients of one app, only while they're fresh", () => {
+		vi.useFakeTimers();
+		const first = sharedInstallationTokenCache("https://api.github.com|1");
+		first.set("42", "ghs_token|...");
+		expect(
+			sharedInstallationTokenCache("https://api.github.com|1").get("42"),
+		).toBe("ghs_token|...");
+		expect(
+			sharedInstallationTokenCache("https://api.github.com|2").get("42"),
+		).toBeUndefined();
+		vi.advanceTimersByTime(10 * 60 * 1000);
+		expect(first.get("42")).toBeUndefined();
 	});
 });

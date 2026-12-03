@@ -5,7 +5,7 @@ import { getDokployUrl } from "../../services/admin";
 import { findBoatSettings } from "../../services/boat";
 import { findServerById } from "../../services/server";
 import {
-	BOAT_PREPARE_DOCKER_SCRIPT,
+	BOAT_BOOT_DIR,
 	BOAT_RUN_LABEL,
 	BOAT_RUN_TTL_SECONDS,
 	BOAT_RUNS_DIR,
@@ -26,8 +26,13 @@ import {
 	buildActCancelScript,
 	buildActCleanupScript,
 	buildActRunScript,
+	waitForBootTask,
 } from "./act";
-import { prepareRunInputs, RunRecorder } from "./run-recorder";
+import {
+	loadRepositoryCheckout,
+	prepareRunInputs,
+	RunRecorder,
+} from "./run-recorder";
 import {
 	openSshSession,
 	runRemoteScript,
@@ -115,10 +120,13 @@ const startBoatRunSandbox = async (
 	}
 	const client = new BoatClient(settings.apiKey);
 	// The snapshot build is shared with other runs, so a cancel stops waiting rather than the build.
-	const snapshot = await Promise.race([
-		ensureBoatSnapshot(organizationId, {
-			log: (line) => recorder.log(`[boat snapshot] ${line}`),
-		}),
+	const [snapshot, checkout] = await Promise.race([
+		Promise.all([
+			ensureBoatSnapshot(organizationId, {
+				log: (line) => recorder.log(`[boat snapshot] ${line}`),
+			}),
+			loadRepositoryCheckout(run),
+		]),
 		untilAborted(signal, "Cancelled while preparing Boat"),
 	]);
 	const name =
@@ -147,13 +155,16 @@ const startBoatRunSandbox = async (
 			ttlSeconds: BOAT_RUN_TTL_SECONDS,
 			labels: { [BOAT_RUN_LABEL]: run.workflowRunId },
 			snapshots: false,
-			...boatRunRunnerSetup({
-				url,
-				workflowRunnerId: runner.workflowRunnerId,
-				name: runner.name,
-				labels: runner.labels,
-				token,
-			}),
+			...boatRunRunnerSetup(
+				{
+					url,
+					workflowRunnerId: runner.workflowRunnerId,
+					name: runner.name,
+					labels: runner.labels,
+					token,
+				},
+				checkout,
+			),
 		},
 		run.workflowRunId,
 		signal,
@@ -257,7 +268,8 @@ const executeBoatRun = async (
 			script: buildActRunScript({
 				...scriptInput,
 				baseDir: BOAT_RUNS_DIR,
-				prepareScript: BOAT_PREPARE_DOCKER_SCRIPT,
+				bootDir: BOAT_BOOT_DIR,
+				prepareScript: waitForBootTask(BOAT_BOOT_DIR, "docker"),
 				platformImages: boatPlatformImages(run.trusted && !usesServices),
 				managedCache: true,
 			}),

@@ -10,7 +10,10 @@ import type { z } from "zod";
 import { BoatClient } from "../utils/boat/client";
 import {
 	ACT_VERSION,
+	buildBootScript,
 	buildWarmActionCacheScript,
+	type RepositoryCheckout,
+	startBootScriptCommands,
 } from "../utils/workflows/act";
 import {
 	BOAT_RUNNER_CLI,
@@ -35,7 +38,7 @@ export const BOAT_RUN_TTL_SECONDS = 7 * 60 * 60;
 // so the base image's containerd can keep running and fail to start the snapshot's newer runc shim
 // ("shim was started through the deprecated API but was built against the new API"). Restarting
 // costs seconds, so it only happens when the running daemons differ from the installed ones.
-export const BOAT_PREPARE_DOCKER_SCRIPT = [
+const BOAT_PREPARE_DOCKER_SCRIPT = [
 	"set -eu",
 	`running_docker=$(docker version --format '{{.Server.Version}}' 2>/dev/null || true)`,
 	`installed_docker=$(dockerd --version | sed -E 's/^Docker version ([^,]+),.*/\\1/')`,
@@ -118,23 +121,40 @@ export const isCurrentBoatSnapshotName = (name: string | null) => {
 };
 
 const RUN_RUNNER_CONFIG = "/home/user/.dokploy-run/runner.json";
+const RUN_BOOT_SCRIPT = "/home/user/.dokploy-run/boot.sh";
+export const BOAT_BOOT_DIR = "/home/user/.dokploy-run/boot";
 
-/** What a run's sandbox needs to start its runner: Boat writes the files and runs the script once it's ready. */
-export const boatRunRunnerSetup = (config: {
-	url: string;
-	workflowRunnerId: string;
-	name: string;
-	labels: string[];
-	token: string;
-}) => ({
+/**
+ * What a run's sandbox needs to start its runner: Boat writes the files and runs the script once
+ * it's ready. The checkout and Docker restart start then too, while the runner claims the run.
+ */
+export const boatRunRunnerSetup = (
+	config: {
+		url: string;
+		workflowRunnerId: string;
+		name: string;
+		labels: string[];
+		token: string;
+	},
+	checkout: RepositoryCheckout,
+) => ({
 	files: [
 		{
 			path: RUN_RUNNER_CONFIG,
 			content: JSON.stringify({ ...config, workDir: BOAT_RUNS_DIR }),
 		},
+		{
+			path: RUN_BOOT_SCRIPT,
+			content: buildBootScript({
+				bootDir: BOAT_BOOT_DIR,
+				checkout,
+				prepareScript: BOAT_PREPARE_DOCKER_SCRIPT,
+			}),
+		},
 	],
 	setupScript: [
-		`chmod 600 ${RUN_RUNNER_CONFIG}`,
+		`chmod 600 ${RUN_RUNNER_CONFIG} ${RUN_BOOT_SCRIPT}`,
+		...startBootScriptCommands(BOAT_BOOT_DIR, RUN_BOOT_SCRIPT),
 		`exec ${BOAT_RUNNER_CLI} start --once --config ${RUN_RUNNER_CONFIG}`,
 	].join("\n"),
 });

@@ -72,6 +72,38 @@ export const deriveGithubApiUrl = (githubUrl?: string | null): string => {
 	return `${protocol}//${host}/api/v3`;
 };
 
+// Installation tokens last an hour and each new one costs a request to GitHub. A client is created
+// per request, so its own token cache never gets reused; this one is shared. Only tokens minted in
+// the last 10 minutes are handed out, so clones and workflow runs (GITHUB_TOKEN) still get 50+.
+const INSTALLATION_TOKEN_REUSE_MS = 10 * 60 * 1000;
+const globalForGithub = globalThis as unknown as {
+	__dokployGithubInstallationTokens?: Map<
+		string,
+		{ value: string; storedAt: number }
+	>;
+};
+globalForGithub.__dokployGithubInstallationTokens ??= new Map();
+const installationTokens = globalForGithub.__dokployGithubInstallationTokens;
+
+export const sharedInstallationTokenCache = (namespace: string) => ({
+	get: (key: string) => {
+		const entry = installationTokens.get(`${namespace}|${key}`);
+		if (!entry || Date.now() - entry.storedAt >= INSTALLATION_TOKEN_REUSE_MS) {
+			return undefined;
+		}
+		return entry.value;
+	},
+	set: (key: string, value: string) => {
+		const now = Date.now();
+		for (const [cached, entry] of installationTokens) {
+			if (now - entry.storedAt >= INSTALLATION_TOKEN_REUSE_MS) {
+				installationTokens.delete(cached);
+			}
+		}
+		installationTokens.set(`${namespace}|${key}`, { value, storedAt: now });
+	},
+});
+
 export const authGithub = (githubProvider: Github): Octokit => {
 	if (!haveGithubRequirements(githubProvider)) {
 		throw new TRPCError({
@@ -80,14 +112,18 @@ export const authGithub = (githubProvider: Github): Octokit => {
 		});
 	}
 
+	const apiUrl = deriveGithubApiUrl(githubProvider?.githubUrl);
 	const octokit: Octokit = new Octokit({
 		authStrategy: createAppAuth,
 		auth: {
 			appId: githubProvider?.githubAppId || 0,
 			privateKey: githubProvider?.githubPrivateKey || "",
 			installationId: githubProvider?.githubInstallationId,
+			cache: sharedInstallationTokenCache(
+				`${apiUrl}|${githubProvider?.githubAppId}`,
+			),
 		},
-		baseUrl: deriveGithubApiUrl(githubProvider?.githubUrl),
+		baseUrl: apiUrl,
 	});
 
 	return octokit;
