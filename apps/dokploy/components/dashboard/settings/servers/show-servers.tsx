@@ -712,7 +712,7 @@ export const ShowServers = () => {
 	return (
 		<div className="w-full">
 			{query?.success && isCloud && <WelcomeSubscription />}
-			<Card className="h-full p-2.5 rounded-xl max-w-6xl mx-auto">
+			<Card className="h-full p-1.5 sm:p-2.5 rounded-xl max-w-6xl mx-auto">
 				<div className="rounded-xl bg-background shadow-md">
 					<CardHeader className="flex flex-row flex-wrap items-start justify-between gap-4">
 						<div className="space-y-1.5">
@@ -742,7 +742,7 @@ export const ShowServers = () => {
 							</div>
 						)}
 					</CardHeader>
-					<CardContent className="space-y-4 py-6 border-t">
+					<CardContent className="px-3 sm:px-6 space-y-4 py-6 border-t">
 						{isPending ? (
 							<div className="flex flex-row gap-2 items-center justify-center text-sm text-muted-foreground min-h-[25vh]">
 								<span>Loading...</span>
