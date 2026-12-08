@@ -16,6 +16,7 @@ export * from "./services/bitbucket";
 export * from "./services/boat";
 export * from "./services/boat-builds";
 export * from "./services/certificate";
+export * from "./services/certificate-conflicts";
 export * from "./services/cloud-compare";
 export * from "./services/cloud-costs";
 export * from "./services/cloud-provider";
