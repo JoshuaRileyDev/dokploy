@@ -38,6 +38,9 @@ export default async function handler(
 	if (!user || !session?.activeOrganizationId) {
 		return sendJson(res, 401, { message: "Unauthorized" });
 	}
+	if (session.signInBlock) {
+		return sendJson(res, 403, { message: session.signInBlock });
+	}
 
 	let logPath: string;
 	try {
