@@ -107,6 +107,7 @@ export const compose = pgTable("compose", {
 	environmentId: text("environmentId")
 		.notNull()
 		.references(() => environments.environmentId, { onDelete: "cascade" }),
+	assignedTo: text("assignedTo"),
 	createdAt: text("createdAt")
 		.notNull()
 		.$defaultFn(() => new Date().toISOString()),
@@ -149,6 +150,7 @@ export const compose = pgTable("compose", {
 				serviceName: string;
 				networkIds: string[];
 				detachDokployNetwork: boolean;
+				attachDokployNetwork?: boolean;
 			}>
 		>()
 		.default([]),
@@ -250,11 +252,18 @@ const createSchema = createInsertSchema(compose, {
 		.optional(),
 	serviceNetworks: z
 		.array(
-			z.object({
-				serviceName: z.string(),
-				networkIds: z.array(z.string()),
-				detachDokployNetwork: z.boolean(),
-			}),
+			z
+				.object({
+					serviceName: z.string(),
+					networkIds: z.array(z.string()),
+					detachDokployNetwork: z.boolean(),
+					attachDokployNetwork: z.boolean().optional(),
+				})
+				.refine(
+					(config) =>
+						!(config.attachDokployNetwork && config.detachDokployNetwork),
+					"Choose either attach or detach for dokploy-network",
+				),
 		)
 		.optional(),
 });
@@ -314,7 +323,7 @@ export const apiUpdateCompose = createSchema
 		composeFile: z.string().optional(),
 		command: z.string().optional(),
 	})
-	.omit({ serverId: true, environmentId: true });
+	.omit({ serverId: true, environmentId: true, assignedTo: true });
 
 export const apiSaveEnvironmentVariablesCompose = createSchema
 	.pick({

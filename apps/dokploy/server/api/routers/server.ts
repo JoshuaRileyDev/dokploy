@@ -53,7 +53,6 @@ import {
 	sql,
 } from "drizzle-orm";
 import { z } from "zod";
-import { updateServersBasedOnQuantity } from "@/pages/api/stripe/webhook";
 import {
 	createTRPCRouter,
 	protectedProcedure,
@@ -83,6 +82,7 @@ import {
 	type ServerRole,
 	server,
 } from "@/server/db/schema";
+import { updateServersBasedOnQuantity } from "@/server/routes/stripe/webhook";
 import {
 	canOwnerCreateMoreServers,
 	createServerWithSideEffects,
